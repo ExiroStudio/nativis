@@ -693,6 +693,7 @@ impl MediaBackend for VideoBackend {
                     width,
                     height,
                     format: 103, // DXGI_FORMAT_NV12
+                    generation: gpu_frame.generation,
                     keeper: gpu_frame.frame_ref.clone(),
                 };
                 self.zero_copy_frames += 1;
@@ -1006,363 +1007,383 @@ fn decoder_thread(
         let mut scaler: Option<(Pixel, u32, u32, Scaler)> = None;
         let mut restart_with_software = false;
 
-        // Item 3: 3-slot pre-allocated planar buffer pool
+        // 4-slot pre-allocated planar buffer pool (4 concurrent frames: last_handle + cached_frame + bounded(1) + decoder)
         struct PlanarSlot {
             y: Arc<[u8]>,
             uv: Arc<[u8]>,
         }
-        let mut pool: [Option<PlanarSlot>; 3] = [None, None, None];
+        let mut pool: [Option<PlanarSlot>; 4] = [None, None, None, None];
         let mut pool_idx = 0usize;
         let mut pool_hits = 0u64;
         let mut pool_misses = 0u64;
         let mut logged_non_nv12 = false;
 
-        'packets: for (stream_ref, packet) in ictx.packets() {
+        'loop_playback: loop {
             if stop.load(Ordering::Acquire) {
                 break 'outer;
             }
-            if stream_ref.index() != video_index {
-                continue;
-            }
 
-            let t0 = Instant::now();
-            if decoder.send_packet(&packet).is_err() {
-                continue;
-            }
+            'packets: for (stream_ref, packet) in ictx.packets() {
+                if stop.load(Ordering::Acquire) {
+                    break 'outer;
+                }
+                if stream_ref.index() != video_index {
+                    continue;
+                }
 
-            while decoder.receive_frame(&mut raw).is_ok() {
-                let t_decode_done = Instant::now();
-                let raw_pts = raw.pts().unwrap_or(0);
+                let t0 = Instant::now();
+                if decoder.send_packet(&packet).is_err() {
+                    continue;
+                }
 
-                // Zero-Copy Direct3D 11 VRAM Texture Path (Phase 1)
-                #[cfg(target_os = "windows")]
-                if let Some(state) = hardware.as_ref() {
-                    if state.is_shared_device
-                        && raw.format() == Pixel::from(ffi::AVPixelFormat::AV_PIX_FMT_D3D11)
-                    {
-                        let current_gpu = resources.gpu_device();
-                        if current_gpu.map_or(0, |g| g.generation) == state.generation {
-                            let cloned_frame = unsafe { ffi::av_frame_clone(raw.as_ptr()) };
-                            if !cloned_frame.is_null() {
-                                struct AvFrameKeeper(*mut ffi::AVFrame);
-                                impl Drop for AvFrameKeeper {
-                                    fn drop(&mut self) {
-                                        unsafe { ffi::av_frame_free(&mut self.0) };
+                while decoder.receive_frame(&mut raw).is_ok() {
+                    let t_decode_done = Instant::now();
+                    let raw_pts = raw.pts().unwrap_or(0);
+
+                    // Zero-Copy Direct3D 11 VRAM Texture Path (Phase 1)
+                    #[cfg(target_os = "windows")]
+                    if let Some(state) = hardware.as_ref() {
+                        if state.is_shared_device
+                            && raw.format() == Pixel::from(ffi::AVPixelFormat::AV_PIX_FMT_D3D11)
+                        {
+                            let current_gpu = resources.gpu_device();
+                            if current_gpu.map_or(0, |g| g.generation) == state.generation {
+                                let cloned_frame = unsafe { ffi::av_frame_clone(raw.as_ptr()) };
+                                if !cloned_frame.is_null() {
+                                    struct AvFrameKeeper(*mut ffi::AVFrame);
+                                    impl Drop for AvFrameKeeper {
+                                        fn drop(&mut self) {
+                                            unsafe { ffi::av_frame_free(&mut self.0) };
+                                        }
                                     }
-                                }
-                                unsafe impl Send for AvFrameKeeper {}
-                                unsafe impl Sync for AvFrameKeeper {}
+                                    unsafe impl Send for AvFrameKeeper {}
+                                    unsafe impl Sync for AvFrameKeeper {}
 
-                                let keeper = Arc::new(AvFrameKeeper(cloned_frame));
-                                // AVFrame.data[0] holds ID3D11Texture2D*; data[1] holds array slice index cast from intptr_t
-                                let tex_ptr = unsafe { (*cloned_frame).data[0] as usize };
-                                let sub_idx = unsafe { (*cloned_frame).data[1] as usize as u32 };
+                                    let keeper = Arc::new(AvFrameKeeper(cloned_frame));
+                                    // AVFrame.data[0] holds ID3D11Texture2D*; data[1] holds array slice index cast from intptr_t
+                                    let tex_ptr = unsafe { (*cloned_frame).data[0] as usize };
+                                    let sub_idx =
+                                        unsafe { (*cloned_frame).data[1] as usize as u32 };
 
-                                let df = DecodedFrame {
-                                    width: raw.width(),
-                                    height: raw.height(),
-                                    pts: raw_pts,
-                                    time_base_num: tb.numerator(),
-                                    time_base_den: tb.denominator(),
-                                    y_plane: Arc::from([]),
-                                    uv_plane: Arc::from([]),
-                                    y_stride: 0,
-                                    uv_stride: 0,
-                                    chroma_height: (raw.height() + 1) / 2,
-                                    d3d11_texture: Some(Arc::new(frame::D3D11GpuFrame {
-                                        texture_ptr: tex_ptr,
-                                        subresource_index: sub_idx,
-                                        frame_ref: Some(keeper),
-                                    })),
-                                };
+                                    let df = DecodedFrame {
+                                        width: raw.width(),
+                                        height: raw.height(),
+                                        pts: raw_pts,
+                                        time_base_num: tb.numerator(),
+                                        time_base_den: tb.denominator(),
+                                        y_plane: Arc::from([]),
+                                        uv_plane: Arc::from([]),
+                                        y_stride: 0,
+                                        uv_stride: 0,
+                                        chroma_height: (raw.height() + 1) / 2,
+                                        d3d11_texture: Some(Arc::new(frame::D3D11GpuFrame {
+                                            texture_ptr: tex_ptr,
+                                            subresource_index: sub_idx,
+                                            generation: state.generation,
+                                            frame_ref: Some(keeper),
+                                        })),
+                                    };
 
-                                let decode_us = t_decode_done.duration_since(t0).as_micros() as u64;
-                                total_decode_us += decode_us;
-                                window_zero_copy_frames += 1;
-                                decode_count += 1;
+                                    let decode_us =
+                                        t_decode_done.duration_since(t0).as_micros() as u64;
+                                    total_decode_us += decode_us;
+                                    window_zero_copy_frames += 1;
+                                    decode_count += 1;
 
-                                if decode_count.is_multiple_of(METRICS_INTERVAL) {
-                                    let elapsed_s = thread_window.elapsed().as_secs_f64();
-                                    let fps = decode_count as f64 / elapsed_s.max(0.001);
-                                    let avg_dec = total_decode_us / decode_count.max(1);
-                                    let avg_xfer = total_transfer_us / decode_count.max(1);
-                                    let avg_scl = total_scale_us / decode_count.max(1);
-                                    let avg_copy = total_copy_us / decode_count.max(1);
-                                    let active_mode = determine_decode_mode(
-                                        window_zero_copy_frames,
-                                        window_readback_frames,
-                                        hardware.as_ref().map(|s| s.device_name),
-                                    );
-                                    info!(
+                                    if decode_count.is_multiple_of(METRICS_INTERVAL) {
+                                        let elapsed_s = thread_window.elapsed().as_secs_f64();
+                                        let fps = decode_count as f64 / elapsed_s.max(0.001);
+                                        let avg_dec = total_decode_us / decode_count.max(1);
+                                        let avg_xfer = total_transfer_us / decode_count.max(1);
+                                        let avg_scl = total_scale_us / decode_count.max(1);
+                                        let avg_copy = total_copy_us / decode_count.max(1);
+                                        let active_mode = determine_decode_mode(
+                                            window_zero_copy_frames,
+                                            window_readback_frames,
+                                            hardware.as_ref().map(|s| s.device_name),
+                                        );
+                                        info!(
                                         "[NATIVIS DECODE] mode={} decode_fps={:.1} zero_copy_frames={} readback_frames={} avg_decode_us={}µs avg_transfer_us={}µs avg_scale_us={}µs avg_copy_us={}µs pool_hits={} pool_misses={}",
                                         active_mode, fps, window_zero_copy_frames, window_readback_frames, avg_dec, avg_xfer, avg_scl, avg_copy, pool_hits, pool_misses
                                     );
-                                    decode_count = 0;
-                                    total_decode_us = 0;
-                                    total_transfer_us = 0;
-                                    total_scale_us = 0;
-                                    total_copy_us = 0;
-                                    window_zero_copy_frames = 0;
-                                    window_readback_frames = 0;
-                                    pool_hits = 0;
-                                    pool_misses = 0;
-                                    thread_window = Instant::now();
-                                }
+                                        decode_count = 0;
+                                        total_decode_us = 0;
+                                        total_transfer_us = 0;
+                                        total_scale_us = 0;
+                                        total_copy_us = 0;
+                                        window_zero_copy_frames = 0;
+                                        window_readback_frames = 0;
+                                        pool_hits = 0;
+                                        pool_misses = 0;
+                                        thread_window = Instant::now();
+                                    }
 
-                                match tx.send(df) {
-                                    Ok(()) => {}
-                                    Err(_) => {
-                                        debug!("[NATIVIS DECODE] channel closed, exiting");
+                                    match tx.send(df) {
+                                        Ok(()) => {}
+                                        Err(_) => {
+                                            debug!("[NATIVIS DECODE] channel closed, exiting");
+                                            break 'outer;
+                                        }
+                                    }
+                                    if stop.load(Ordering::Acquire) {
                                         break 'outer;
                                     }
+                                    continue;
                                 }
-                                if stop.load(Ordering::Acquire) {
-                                    break 'outer;
-                                }
-                                continue;
-                            }
-                        } else if !logged_recreate_fallback {
-                            warn!(
+                            } else if !logged_recreate_fallback {
+                                warn!(
                                 "[NATIVIS DECODE] Renderer device was recreated (generation mismatch: {} vs {}); falling back to CPU readback",
                                 state.generation,
                                 current_gpu.map_or(0, |g| g.generation)
                             );
-                            logged_recreate_fallback = true;
-                        }
-                    }
-                }
-
-                let source = if let Some(state) = hardware.as_ref() {
-                    if raw.format() == Pixel::from(state.pixel_format) {
-                        unsafe {
-                            ffi::av_frame_unref(transferred.as_mut_ptr());
-                            if ffi::av_hwframe_transfer_data(
-                                transferred.as_mut_ptr(),
-                                raw.as_ptr(),
-                                0,
-                            ) < 0
-                            {
-                                if preference == DecodePreference::Auto {
-                                    warn!("[NATIVIS DECODE] hardware frame transfer failed; restarting with software decode");
-                                    allow_hardware = false;
-                                    restart_with_software = true;
-                                    break 'packets;
-                                }
-                                error!("[NATIVIS DECODE] hardware frame transfer failed");
-                                break 'outer;
+                                logged_recreate_fallback = true;
                             }
                         }
-                        &transferred
+                    }
+
+                    let source = if let Some(state) = hardware.as_ref() {
+                        if raw.format() == Pixel::from(state.pixel_format) {
+                            unsafe {
+                                ffi::av_frame_unref(transferred.as_mut_ptr());
+                                if ffi::av_hwframe_transfer_data(
+                                    transferred.as_mut_ptr(),
+                                    raw.as_ptr(),
+                                    0,
+                                ) < 0
+                                {
+                                    if preference == DecodePreference::Auto {
+                                        warn!("[NATIVIS DECODE] hardware frame transfer failed; restarting with software decode");
+                                        allow_hardware = false;
+                                        restart_with_software = true;
+                                        break 'packets;
+                                    }
+                                    error!("[NATIVIS DECODE] hardware frame transfer failed");
+                                    break 'outer;
+                                }
+                            }
+                            &transferred
+                        } else {
+                            &raw
+                        }
                     } else {
                         &raw
-                    }
-                } else {
-                    &raw
-                };
-                let t_transfer_done = Instant::now();
+                    };
+                    let t_transfer_done = Instant::now();
 
-                let source_format = source.format();
-                let source_width = source.width();
-                let source_height = source.height();
-                if source_width == 0 || source_height == 0 {
-                    continue;
-                }
-
-                let mut scale_done = t_transfer_done;
-                let (y_stride, uv_stride, y_src, uv_src) = if source_format == Pixel::NV12 {
-                    (
-                        source.stride(0) as u32,
-                        source.stride(1) as u32,
-                        source.data(0),
-                        source.data(1),
-                    )
-                } else {
-                    let needs_scaler = scaler.as_ref().is_none_or(|(format, width, height, _)| {
-                        *format != source_format
-                            || *width != source_width
-                            || *height != source_height
-                    });
-                    if needs_scaler {
-                        if !logged_non_nv12 {
-                            info!("[NATIVIS DECODE] Source format {:?} is 10-bit / non-NV12; converting via CPU swscale", source_format);
-                            logged_non_nv12 = true;
-                        }
-                        let Ok(next_scaler) = Scaler::get(
-                            source_format,
-                            source_width,
-                            source_height,
-                            Pixel::NV12,
-                            source_width,
-                            source_height,
-                            ScaleFlags::BILINEAR,
-                        ) else {
-                            warn!(
-                                ?source_format,
-                                "[NATIVIS DECODE] scaler setup failed; dropping frame"
-                            );
-                            continue;
-                        };
-                        scaler = Some((source_format, source_width, source_height, next_scaler));
-                    }
-                    if nv12.format() != Pixel::NV12
-                        || nv12.width() != source_width
-                        || nv12.height() != source_height
-                    {
-                        nv12 = ffmpeg::util::frame::video::Video::new(
-                            Pixel::NV12,
-                            source_width,
-                            source_height,
-                        );
-                    }
-                    if scaler.as_mut().unwrap().3.run(source, &mut nv12).is_err() {
+                    let source_format = source.format();
+                    let source_width = source.width();
+                    let source_height = source.height();
+                    if source_width == 0 || source_height == 0 {
                         continue;
                     }
-                    scale_done = Instant::now();
-                    (
-                        nv12.stride(0) as u32,
-                        nv12.stride(1) as u32,
-                        nv12.data(0),
-                        nv12.data(1),
-                    )
-                };
 
-                // Readback Architecture & Memory Model:
-                // - Copy #1: GPU VRAM -> host memory via av_hwframe_transfer_data.
-                // - Copy #2: FFmpeg AVFrame buffers -> 3-slot pre-allocated planar buffer pool (copy_from_slice).
-                //   NOTE (R6b): The earlier comment claiming this copy "cannot be avoided without
-                //   exposing AVBufferRef/AVFrame across the plugin ABI (D3)" was INCORRECT. It is
-                //   possible to wrap a pool slot with av_buffer_create and pass it as the dst->buf[0]
-                //   to av_hwframe_transfer_data, letting the driver write directly into the pool —
-                //   all within this plugin, no FFmpeg types cross the ABI. That would eliminate Copy #2.
-                //   The current copy_from_slice approach is kept for simplicity and because
-                //   av_hwframe_transfer_data layout guarantees vary by driver (planar vs semi-planar
-                //   strides differ across VAAPI drivers). The copy also allows pool slots to use a
-                //   canonical stride (width, no padding), which the sink and consumer both expect.
-                //   If profiling shows Copy #2 is a bottleneck, revisit with av_buffer_create wrapping.
-                // - Pool Hit Guarantees: With crossbeam bounded(1) queue, at most 1 frame waits in channel,
-                //   1 frame is held by the renderer/sink, and 1 frame is being populated by decoder.
-                //   With 3 slots in the ring, slot recycling always observes strong_count == 1 after warmup,
-                //   yielding 100% steady-state pool hits and eliminating memory allocations/page faults.
-                // - Copy #3: Host memory -> GPU staging/texture in sink via D3D11_MAP_WRITE_DISCARD.
-                let (y_plane, uv_plane) = {
-                    let slot = &mut pool[pool_idx];
-                    pool_idx = (pool_idx + 1) % 3;
-
-                    let reusable = match slot {
-                        Some(ref mut s)
-                            if s.y.len() == y_src.len() && s.uv.len() == uv_src.len() =>
-                        {
-                            if let (Some(y_mut), Some(uv_mut)) =
-                                (Arc::get_mut(&mut s.y), Arc::get_mut(&mut s.uv))
-                            {
-                                y_mut.copy_from_slice(y_src);
-                                uv_mut.copy_from_slice(uv_src);
-                                true
-                            } else {
-                                false
+                    let mut scale_done = t_transfer_done;
+                    let (y_stride, uv_stride, y_src, uv_src) = if source_format == Pixel::NV12 {
+                        (
+                            source.stride(0) as u32,
+                            source.stride(1) as u32,
+                            source.data(0),
+                            source.data(1),
+                        )
+                    } else {
+                        let needs_scaler =
+                            scaler.as_ref().is_none_or(|(format, width, height, _)| {
+                                *format != source_format
+                                    || *width != source_width
+                                    || *height != source_height
+                            });
+                        if needs_scaler {
+                            if !logged_non_nv12 {
+                                info!("[NATIVIS DECODE] Source format {:?} is 10-bit / non-NV12; converting via CPU swscale", source_format);
+                                logged_non_nv12 = true;
                             }
+                            let Ok(next_scaler) = Scaler::get(
+                                source_format,
+                                source_width,
+                                source_height,
+                                Pixel::NV12,
+                                source_width,
+                                source_height,
+                                ScaleFlags::BILINEAR,
+                            ) else {
+                                warn!(
+                                    ?source_format,
+                                    "[NATIVIS DECODE] scaler setup failed; dropping frame"
+                                );
+                                continue;
+                            };
+                            scaler =
+                                Some((source_format, source_width, source_height, next_scaler));
                         }
-                        _ => false,
+                        if nv12.format() != Pixel::NV12
+                            || nv12.width() != source_width
+                            || nv12.height() != source_height
+                        {
+                            nv12 = ffmpeg::util::frame::video::Video::new(
+                                Pixel::NV12,
+                                source_width,
+                                source_height,
+                            );
+                        }
+                        if scaler.as_mut().unwrap().3.run(source, &mut nv12).is_err() {
+                            continue;
+                        }
+                        scale_done = Instant::now();
+                        (
+                            nv12.stride(0) as u32,
+                            nv12.stride(1) as u32,
+                            nv12.data(0),
+                            nv12.data(1),
+                        )
                     };
 
-                    if reusable {
-                        pool_hits += 1;
-                        let s = slot.as_ref().unwrap();
-                        (Arc::clone(&s.y), Arc::clone(&s.uv))
-                    } else {
-                        pool_misses += 1;
-                        let y: Arc<[u8]> = Arc::from(y_src);
-                        let uv: Arc<[u8]> = Arc::from(uv_src);
-                        let y_clone = Arc::clone(&y);
-                        let uv_clone = Arc::clone(&uv);
-                        *slot = Some(PlanarSlot { y, uv });
-                        (y_clone, uv_clone)
-                    }
-                };
-                let copy_done = Instant::now();
+                    // Readback Architecture & Memory Model:
+                    // - Copy #1: GPU VRAM -> host memory via av_hwframe_transfer_data.
+                    // - Copy #2: FFmpeg AVFrame buffers -> 3-slot pre-allocated planar buffer pool (copy_from_slice).
+                    //   NOTE (R6b): The earlier comment claiming this copy "cannot be avoided without
+                    //   exposing AVBufferRef/AVFrame across the plugin ABI (D3)" was INCORRECT. It is
+                    //   possible to wrap a pool slot with av_buffer_create and pass it as the dst->buf[0]
+                    //   to av_hwframe_transfer_data, letting the driver write directly into the pool —
+                    //   all within this plugin, no FFmpeg types cross the ABI. That would eliminate Copy #2.
+                    //   The current copy_from_slice approach is kept for simplicity and because
+                    //   av_hwframe_transfer_data layout guarantees vary by driver (planar vs semi-planar
+                    //   strides differ across VAAPI drivers). The copy also allows pool slots to use a
+                    //   canonical stride (width, no padding), which the sink and consumer both expect.
+                    //   If profiling shows Copy #2 is a bottleneck, revisit with av_buffer_create wrapping.
+                    // - Pool Hit Guarantees: At most 1 frame is held by VideoBackend::last_handle,
+                    //   1 frame in cached_frame (lookahead), 1 frame in crossbeam bounded(1) channel,
+                    //   and 1 frame being populated by decoder = 4 concurrent frames.
+                    //   With 4 slots in the ring, slot recycling observes strong_count == 1 after warmup,
+                    //   eliminating steady-state pool_misses (which were 300/300 with 3 slots).
+                    // - Copy #3: Host memory -> GPU staging/texture in sink via D3D11_MAP_WRITE_DISCARD.
+                    let (y_plane, uv_plane) = {
+                        let slot = &mut pool[pool_idx];
+                        pool_idx = (pool_idx + 1) % 4;
 
-                let decode_us = t_decode_done.duration_since(t0).as_micros() as u64;
-                let transfer_us = t_transfer_done.duration_since(t_decode_done).as_micros() as u64;
-                let scale_us = scale_done.duration_since(t_transfer_done).as_micros() as u64;
-                let copy_us = copy_done.duration_since(scale_done).as_micros() as u64;
+                        let reusable = match slot {
+                            Some(ref mut s)
+                                if s.y.len() == y_src.len() && s.uv.len() == uv_src.len() =>
+                            {
+                                if let (Some(y_mut), Some(uv_mut)) =
+                                    (Arc::get_mut(&mut s.y), Arc::get_mut(&mut s.uv))
+                                {
+                                    y_mut.copy_from_slice(y_src);
+                                    uv_mut.copy_from_slice(uv_src);
+                                    true
+                                } else {
+                                    false
+                                }
+                            }
+                            _ => false,
+                        };
 
-                // PENTING: stride SEBENARNYA dari FFmpeg, bukan diasumsikan width*N.
-                // FFmpeg sering align ke 32 byte untuk SIMD, jadi stride >= width.
-                let chroma_h = source_height.div_ceil(2);
+                        if reusable {
+                            pool_hits += 1;
+                            let s = slot.as_ref().unwrap();
+                            (Arc::clone(&s.y), Arc::clone(&s.uv))
+                        } else {
+                            pool_misses += 1;
+                            let y: Arc<[u8]> = Arc::from(y_src);
+                            let uv: Arc<[u8]> = Arc::from(uv_src);
+                            let y_clone = Arc::clone(&y);
+                            let uv_clone = Arc::clone(&uv);
+                            *slot = Some(PlanarSlot { y, uv });
+                            (y_clone, uv_clone)
+                        }
+                    };
+                    let copy_done = Instant::now();
 
-                let df = DecodedFrame {
-                    width: source_width,
-                    height: source_height,
-                    pts: raw_pts,
-                    time_base_num: tb.numerator(),
-                    time_base_den: tb.denominator(),
-                    y_plane,
-                    uv_plane,
-                    y_stride,
-                    uv_stride,
-                    chroma_height: chroma_h,
-                    d3d11_texture: None,
-                };
+                    let decode_us = t_decode_done.duration_since(t0).as_micros() as u64;
+                    let transfer_us =
+                        t_transfer_done.duration_since(t_decode_done).as_micros() as u64;
+                    let scale_us = scale_done.duration_since(t_transfer_done).as_micros() as u64;
+                    let copy_us = copy_done.duration_since(scale_done).as_micros() as u64;
 
-                total_decode_us += decode_us;
-                total_transfer_us += transfer_us;
-                total_scale_us += scale_us;
-                total_copy_us += copy_us;
-                window_readback_frames += 1;
-                decode_count += 1;
+                    // PENTING: stride SEBENARNYA dari FFmpeg, bukan diasumsikan width*N.
+                    // FFmpeg sering align ke 32 byte untuk SIMD, jadi stride >= width.
+                    let chroma_h = source_height.div_ceil(2);
 
-                if decode_count.is_multiple_of(METRICS_INTERVAL) {
-                    let elapsed_s = thread_window.elapsed().as_secs_f64();
-                    let fps = decode_count as f64 / elapsed_s.max(0.001);
-                    let avg_dec = total_decode_us / decode_count.max(1);
-                    let avg_xfer = total_transfer_us / decode_count.max(1);
-                    let avg_scl = total_scale_us / decode_count.max(1);
-                    let avg_copy = total_copy_us / decode_count.max(1);
-                    let active_mode = determine_decode_mode(
-                        window_zero_copy_frames,
-                        window_readback_frames,
-                        hardware.as_ref().map(|s| s.device_name),
-                    );
-                    info!(
+                    let df = DecodedFrame {
+                        width: source_width,
+                        height: source_height,
+                        pts: raw_pts,
+                        time_base_num: tb.numerator(),
+                        time_base_den: tb.denominator(),
+                        y_plane,
+                        uv_plane,
+                        y_stride,
+                        uv_stride,
+                        chroma_height: chroma_h,
+                        d3d11_texture: None,
+                    };
+
+                    total_decode_us += decode_us;
+                    total_transfer_us += transfer_us;
+                    total_scale_us += scale_us;
+                    total_copy_us += copy_us;
+                    window_readback_frames += 1;
+                    decode_count += 1;
+
+                    if decode_count.is_multiple_of(METRICS_INTERVAL) {
+                        let elapsed_s = thread_window.elapsed().as_secs_f64();
+                        let fps = decode_count as f64 / elapsed_s.max(0.001);
+                        let avg_dec = total_decode_us / decode_count.max(1);
+                        let avg_xfer = total_transfer_us / decode_count.max(1);
+                        let avg_scl = total_scale_us / decode_count.max(1);
+                        let avg_copy = total_copy_us / decode_count.max(1);
+                        let active_mode = determine_decode_mode(
+                            window_zero_copy_frames,
+                            window_readback_frames,
+                            hardware.as_ref().map(|s| s.device_name),
+                        );
+                        info!(
                         "[NATIVIS DECODE] mode={} decode_fps={:.1} zero_copy_frames={} readback_frames={} avg_decode_us={}µs avg_transfer_us={}µs avg_scale_us={}µs avg_copy_us={}µs (scale_pct={:.0}%) pool_hits={} pool_misses={}",
                         active_mode, fps, window_zero_copy_frames, window_readback_frames, avg_dec, avg_xfer, avg_scl, avg_copy,
                         (avg_scl as f64 / (avg_dec + avg_xfer + avg_scl + avg_copy).max(1) as f64) * 100.0,
                         pool_hits, pool_misses,
                     );
-                    decode_count = 0;
-                    total_decode_us = 0;
-                    total_transfer_us = 0;
-                    total_scale_us = 0;
-                    total_copy_us = 0;
-                    window_zero_copy_frames = 0;
-                    window_readback_frames = 0;
-                    pool_hits = 0;
-                    pool_misses = 0;
-                    thread_window = Instant::now();
-                }
+                        decode_count = 0;
+                        total_decode_us = 0;
+                        total_transfer_us = 0;
+                        total_scale_us = 0;
+                        total_copy_us = 0;
+                        window_zero_copy_frames = 0;
+                        window_readback_frames = 0;
+                        pool_hits = 0;
+                        pool_misses = 0;
+                        thread_window = Instant::now();
+                    }
 
-                match tx.send(df) {
-                    Ok(()) => {}
-                    // Runtime dropped the receiver — exit cleanly.
-                    Err(_) => {
-                        debug!("[NATIVIS DECODE] channel closed, exiting");
+                    match tx.send(df) {
+                        Ok(()) => {}
+                        // Runtime dropped the receiver — exit cleanly.
+                        Err(_) => {
+                            debug!("[NATIVIS DECODE] channel closed, exiting");
+                            break 'outer;
+                        }
+                    }
+
+                    if stop.load(Ordering::Acquire) {
                         break 'outer;
                     }
                 }
-
-                if stop.load(Ordering::Acquire) {
-                    break 'outer;
-                }
             }
-        }
 
-        if restart_with_software {
-            continue 'outer;
-        }
+            if restart_with_software {
+                continue 'outer;
+            }
 
-        // EOF — flush to clear any stale B-frames, then restart seamlessly.
-        decoder.flush();
-        debug!("[NATIVIS DECODE] EOF — restarting for loop playback");
+            // EOF — flush B-frames and seek to start without tearing down decoder/D3D11VA/pool.
+            decoder.flush();
+            if let Err(e) = ictx.seek(0, ..) {
+                warn!(
+                    "[NATIVIS DECODE] EOF seek failed ({}); reopening container cleanly",
+                    e
+                );
+                break 'loop_playback;
+            }
+            debug!("[NATIVIS DECODE] EOF — seeked to start for loop playback");
+        }
     }
 
     info!("[NATIVIS DECODE] decoder thread exited cleanly");
@@ -1415,6 +1436,7 @@ mod tests {
             width: 1920,
             height: 1080,
             format: 103,
+            generation: 1,
             keeper: Some(keeper),
         };
 
