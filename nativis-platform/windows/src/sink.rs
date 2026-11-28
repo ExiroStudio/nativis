@@ -106,34 +106,23 @@ impl FrameSink for WindowsDirectSink {
                 }
             };
 
-            // 1. Adjust swapchain buffers if window dimensions changed
-            let current_hwnd = self
-                .wallpaper_hwnd
-                .load(std::sync::atomic::Ordering::Relaxed);
-            if current_hwnd != 0 {
-                let mut rc: windows::Win32::Foundation::RECT = unsafe { std::mem::zeroed() };
-                let ok = unsafe {
-                    windows::Win32::UI::WindowsAndMessaging::GetClientRect(
-                        windows::Win32::Foundation::HWND(current_hwnd as *mut _),
-                        &mut rc,
-                    )
-                };
-                if ok.is_ok() {
-                    let win_w = (rc.right - rc.left) as u32;
-                    let win_h = (rc.bottom - rc.top) as u32;
-                    if win_w > 0
-                        && win_h > 0
-                        && (win_w != renderer.width() || win_h != renderer.height())
-                    {
-                        let _ = renderer.resize(win_w, win_h);
-                    }
-                }
+            // 1. Adjust all per-monitor swapchain buffers if any monitor window changed size
+            if let Err(e) = renderer.sync_output_sizes() {
+                warn!("D3D11 sync_output_sizes error: {}", e);
             }
 
             // 2. Acquire frame resource and render
             let success = self.resources.acquire(frame.resource, |res| {
                 // Zero-Copy Direct3D 11 VRAM Texture Path
                 if let Some(gpu) = res.as_any().downcast_ref::<D3D11TextureResource>() {
+                    if gpu.generation != 0 && gpu.generation != renderer.generation() {
+                        warn!(
+                            "Skipping stale zero-copy D3D11 frame (frame_gen={} != renderer_gen={})",
+                            gpu.generation,
+                            renderer.generation()
+                        );
+                        return false;
+                    }
                     let ptr = gpu.texture_ptr as *mut std::ffi::c_void;
                     if ptr.is_null() {
                         return false;
@@ -162,8 +151,8 @@ impl FrameSink for WindowsDirectSink {
 
                     let y_w = planar.width;
                     let y_h = planar.height;
-                    let uv_w = (planar.width + 1) / 2;
-                    let uv_h = (planar.height + 1) / 2;
+                    let uv_w = planar.width.div_ceil(2);
+                    let uv_h = planar.height.div_ceil(2);
 
                     if let Err(e) = renderer.draw_nv12(
                         &y_plane.data,

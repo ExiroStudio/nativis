@@ -343,6 +343,10 @@ pub fn on_display_changed() {
     }
 }
 
+/// WinEvent foreground hook callback.
+///
+/// # Safety
+/// Must only be invoked by Windows `SetWinEventHook` on a valid UI/message-pump thread.
 #[cfg(windows)]
 pub unsafe extern "system" fn winevent_proc(
     _hwineventhook: windows::Win32::UI::Accessibility::HWINEVENTHOOK,
