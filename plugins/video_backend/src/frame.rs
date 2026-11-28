@@ -12,6 +12,7 @@ use std::time::Duration;
 pub struct D3D11GpuFrame {
     pub texture_ptr: usize,
     pub subresource_index: u32,
+    pub generation: u64,
     pub frame_ref: Option<Arc<dyn std::any::Any + Send + Sync>>,
 }
 

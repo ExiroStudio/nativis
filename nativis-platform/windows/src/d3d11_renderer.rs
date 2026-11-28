@@ -3,30 +3,54 @@ use anyhow::{bail, Result};
 #[cfg(windows)]
 use anyhow::Context;
 #[cfg(windows)]
-use tracing::info;
+use tracing::{info, warn};
+
+/// Compute UV scale & offset `[scale_x, scale_y, offset_x, offset_y]` for `Fill` (aspect-preserving
+/// center crop) when drawing a source frame `(src_w, src_h)` into a monitor viewport `(dst_w, dst_h)`.
+pub fn compute_fill_uv_transform(src_w: u32, src_h: u32, dst_w: u32, dst_h: u32) -> [f32; 4] {
+    if src_w == 0 || src_h == 0 || dst_w == 0 || dst_h == 0 {
+        return [1.0, 1.0, 0.0, 0.0];
+    }
+    let src_aspect = src_w as f32 / src_h as f32;
+    let dst_aspect = dst_w as f32 / dst_h as f32;
+    if (src_aspect - dst_aspect).abs() < 1e-4 {
+        return [1.0, 1.0, 0.0, 0.0];
+    }
+    if src_aspect > dst_aspect {
+        let scale_x = dst_aspect / src_aspect;
+        let offset_x = (1.0 - scale_x) * 0.5;
+        [scale_x, 1.0, offset_x, 0.0]
+    } else {
+        let scale_y = src_aspect / dst_aspect;
+        let offset_y = (1.0 - scale_y) * 0.5;
+        [1.0, scale_y, 0.0, offset_y]
+    }
+}
 
 #[cfg(windows)]
 use windows::{
     core::{Interface, PCSTR},
     Win32::{
-        Foundation::{HMODULE, HWND},
+        Foundation::{HMODULE, HWND, RECT},
         Graphics::{
             Direct3D::{
                 Fxc::{D3DCompile, D3DCOMPILE_ENABLE_STRICTNESS, D3DCOMPILE_OPTIMIZATION_LEVEL3},
                 ID3DBlob, D3D11_SRV_DIMENSION_TEXTURE2D, D3D_DRIVER_TYPE_HARDWARE,
-                D3D_FEATURE_LEVEL_11_0, D3D_FEATURE_LEVEL_11_1,
+                D3D_DRIVER_TYPE_UNKNOWN, D3D_FEATURE_LEVEL_11_0, D3D_FEATURE_LEVEL_11_1,
                 D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST,
             },
             Direct3D11::{
-                D3D11CreateDevice, ID3D11Device, ID3D11DeviceContext, ID3D11Multithread,
-                ID3D11PixelShader, ID3D11RenderTargetView, ID3D11SamplerState,
+                D3D11CreateDevice, ID3D11Buffer, ID3D11Device, ID3D11DeviceContext,
+                ID3D11Multithread, ID3D11PixelShader, ID3D11RenderTargetView, ID3D11SamplerState,
                 ID3D11ShaderResourceView, ID3D11Texture2D, ID3D11VertexShader,
-                D3D11_BIND_SHADER_RESOURCE, D3D11_COMPARISON_NEVER, D3D11_CPU_ACCESS_WRITE,
-                D3D11_CREATE_DEVICE_BGRA_SUPPORT, D3D11_FILTER_MIN_MAG_MIP_LINEAR,
-                D3D11_FLOAT32_MAX, D3D11_MAPPED_SUBRESOURCE, D3D11_MAP_WRITE_DISCARD,
-                D3D11_SAMPLER_DESC, D3D11_SDK_VERSION, D3D11_SHADER_RESOURCE_VIEW_DESC,
-                D3D11_TEXTURE2D_DESC, D3D11_TEXTURE_ADDRESS_CLAMP, D3D11_USAGE_DEFAULT,
-                D3D11_USAGE_DYNAMIC, D3D11_VIEWPORT,
+                D3D11_BIND_CONSTANT_BUFFER, D3D11_BIND_SHADER_RESOURCE, D3D11_BUFFER_DESC,
+                D3D11_COMPARISON_NEVER, D3D11_CPU_ACCESS_WRITE, D3D11_CREATE_DEVICE_BGRA_SUPPORT,
+                D3D11_CREATE_DEVICE_FLAG, D3D11_CREATE_DEVICE_VIDEO_SUPPORT,
+                D3D11_FILTER_MIN_MAG_MIP_LINEAR, D3D11_FLOAT32_MAX, D3D11_MAPPED_SUBRESOURCE,
+                D3D11_MAP_WRITE_DISCARD, D3D11_SAMPLER_DESC, D3D11_SDK_VERSION,
+                D3D11_SHADER_RESOURCE_VIEW_DESC, D3D11_SUBRESOURCE_DATA, D3D11_TEXTURE2D_DESC,
+                D3D11_TEXTURE_ADDRESS_CLAMP, D3D11_USAGE_DEFAULT, D3D11_USAGE_DYNAMIC,
+                D3D11_VIEWPORT,
             },
             Dxgi::{
                 Common::{
@@ -34,16 +58,24 @@ use windows::{
                     DXGI_FORMAT_R8G8B8A8_UNORM, DXGI_FORMAT_R8G8_UNORM, DXGI_FORMAT_R8_UNORM,
                     DXGI_SAMPLE_DESC,
                 },
-                IDXGIAdapter, IDXGIDevice, IDXGIFactory2, IDXGISwapChain1, DXGI_MWA_NO_ALT_ENTER,
-                DXGI_PRESENT, DXGI_SCALING_STRETCH, DXGI_SWAP_CHAIN_DESC1, DXGI_SWAP_CHAIN_FLAG,
+                CreateDXGIFactory1, IDXGIAdapter, IDXGIAdapter1, IDXGIDevice, IDXGIFactory2,
+                IDXGIFactory6, IDXGISwapChain1, DXGI_GPU_PREFERENCE_HIGH_PERFORMANCE,
+                DXGI_GPU_PREFERENCE_MINIMUM_POWER, DXGI_MWA_NO_ALT_ENTER, DXGI_PRESENT,
+                DXGI_SCALING_STRETCH, DXGI_SWAP_CHAIN_DESC1, DXGI_SWAP_CHAIN_FLAG,
                 DXGI_SWAP_EFFECT_FLIP_DISCARD, DXGI_USAGE_RENDER_TARGET_OUTPUT,
             },
         },
+        UI::WindowsAndMessaging::GetClientRect,
     },
 };
 
 #[cfg(windows)]
 const VS_SOURCE: &[u8] = b"
+cbuffer UvTransform : register(b0) {
+    float2 uv_scale;
+    float2 uv_offset;
+};
+
 struct VSOutput {
     float4 pos : SV_Position;
     float2 uv : TEXCOORD0;
@@ -51,8 +83,9 @@ struct VSOutput {
 
 VSOutput main(uint vertex_id : SV_VertexID) {
     VSOutput output;
-    output.uv = float2((vertex_id << 1) & 2, vertex_id & 2);
-    output.pos = float4(output.uv * float2(2.0, -2.0) + float2(-1.0, 1.0), 0.0, 1.0);
+    float2 raw_uv = float2((vertex_id << 1) & 2, vertex_id & 2);
+    output.uv = raw_uv * uv_scale + uv_offset;
+    output.pos = float4(raw_uv * float2(2.0, -2.0) + float2(-1.0, 1.0), 0.0, 1.0);
     return output;
 }
 \0";
@@ -130,7 +163,24 @@ unsafe fn compile_shader(source: &[u8], entry_point: &str, target: &str) -> Resu
         return Err(e.into());
     }
 
-    Ok(code_blob.context("No shader bytecode produced")?)
+    code_blob.context("No shader bytecode produced")
+}
+
+#[cfg(windows)]
+#[derive(Clone, Copy)]
+pub struct MonitorWindowTarget {
+    pub hwnd: HWND,
+    pub width: u32,
+    pub height: u32,
+}
+
+#[cfg(windows)]
+struct SwapChainOutput {
+    hwnd: isize,
+    swap_chain: IDXGISwapChain1,
+    render_target_view: Option<ID3D11RenderTargetView>,
+    width: u32,
+    height: u32,
 }
 
 #[cfg(windows)]
@@ -143,12 +193,121 @@ enum LastDrawKind {
 }
 
 #[cfg(windows)]
+unsafe fn create_preferred_d3d11_device() -> Result<(
+    ID3D11Device,
+    ID3D11DeviceContext,
+    windows::Win32::Graphics::Direct3D::D3D_FEATURE_LEVEL,
+)> {
+    let pref_env = std::env::var("NATIVIS_D3D11_GPU_PREFERENCE")
+        .unwrap_or_else(|_| "minimum_power".to_owned())
+        .to_ascii_lowercase();
+
+    let preferred_adapter: Option<IDXGIAdapter> = if pref_env == "auto" {
+        info!("D3D11 GPU preference set to 'auto' (using DXGI default adapter)");
+        None
+    } else {
+        let gpu_pref = if pref_env == "high_performance" {
+            DXGI_GPU_PREFERENCE_HIGH_PERFORMANCE
+        } else {
+            DXGI_GPU_PREFERENCE_MINIMUM_POWER
+        };
+
+        match CreateDXGIFactory1::<IDXGIFactory6>() {
+            Ok(factory6) => match factory6.EnumAdapterByGpuPreference::<IDXGIAdapter1>(0, gpu_pref)
+            {
+                Ok(adapter1) => {
+                    if let Ok(desc) = adapter1.GetDesc1() {
+                        let name = String::from_utf16_lossy(&desc.Description)
+                            .trim_matches('\0')
+                            .to_string();
+                        info!(
+                            "Selected D3D11 adapter via {:?}: '{}' (Vendor=0x{:04X}, Device=0x{:04X}, DedicatedVRAM={} MB)",
+                            pref_env,
+                            name,
+                            desc.VendorId,
+                            desc.DeviceId,
+                            desc.DedicatedVideoMemory / (1024 * 1024)
+                        );
+                    }
+                    match adapter1.cast::<IDXGIAdapter>() {
+                        Ok(a) => Some(a),
+                        Err(e) => {
+                            warn!("Failed to cast IDXGIAdapter1 to IDXGIAdapter: {:?}; using default adapter", e);
+                            None
+                        }
+                    }
+                }
+                Err(e) => {
+                    warn!("EnumAdapterByGpuPreference({:?}) failed: {:?}; falling back to DXGI default adapter", pref_env, e);
+                    None
+                }
+            },
+            Err(e) => {
+                warn!("CreateDXGIFactory1<IDXGIFactory6> failed: {:?}; falling back to DXGI default adapter", e);
+                None
+            }
+        }
+    };
+
+    let levels = [D3D_FEATURE_LEVEL_11_1, D3D_FEATURE_LEVEL_11_0];
+    let try_create = |flags: D3D11_CREATE_DEVICE_FLAG| -> Result<(
+        ID3D11Device,
+        ID3D11DeviceContext,
+        windows::Win32::Graphics::Direct3D::D3D_FEATURE_LEVEL,
+    )> {
+        let mut device_opt: Option<ID3D11Device> = None;
+        let mut context_opt: Option<ID3D11DeviceContext> = None;
+        let mut feature_level = D3D_FEATURE_LEVEL_11_0;
+
+        let res = match preferred_adapter.as_ref() {
+            Some(adapter) => D3D11CreateDevice(
+                adapter,
+                D3D_DRIVER_TYPE_UNKNOWN,
+                HMODULE::default(),
+                flags,
+                Some(&levels),
+                D3D11_SDK_VERSION,
+                Some(&mut device_opt),
+                Some(&mut feature_level),
+                Some(&mut context_opt),
+            ),
+            None => D3D11CreateDevice(
+                None::<&IDXGIAdapter>,
+                D3D_DRIVER_TYPE_HARDWARE,
+                HMODULE::default(),
+                flags,
+                Some(&levels),
+                D3D11_SDK_VERSION,
+                Some(&mut device_opt),
+                Some(&mut feature_level),
+                Some(&mut context_opt),
+            ),
+        };
+        res.context("D3D11CreateDevice failed")?;
+        let device = device_opt.context("D3D11Device was null")?;
+        let context = context_opt.context("D3D11DeviceContext was null")?;
+        Ok((device, context, feature_level))
+    };
+
+    match try_create(D3D11_CREATE_DEVICE_BGRA_SUPPORT | D3D11_CREATE_DEVICE_VIDEO_SUPPORT) {
+        Ok(res) => Ok(res),
+        Err(e) => {
+            warn!(
+                "D3D11CreateDevice with VIDEO_SUPPORT failed ({:?}); retrying with BGRA_SUPPORT only",
+                e
+            );
+            try_create(D3D11_CREATE_DEVICE_BGRA_SUPPORT)
+        }
+    }
+}
+
+#[cfg(windows)]
 pub struct D3D11Renderer {
     device: ID3D11Device,
     context: ID3D11DeviceContext,
-    swap_chain: IDXGISwapChain1,
-    render_target_view: Option<ID3D11RenderTargetView>,
+    outputs: Vec<SwapChainOutput>,
     sampler: ID3D11SamplerState,
+    uv_cb: ID3D11Buffer,
 
     vertex_shader: ID3D11VertexShader,
     pixel_shader_nv12: ID3D11PixelShader,
@@ -176,43 +335,36 @@ pub struct D3D11Renderer {
     last_zero_copy_h: u32,
 
     last_draw_kind: LastDrawKind,
-
-    width: u32,
-    height: u32,
+    generation: u64,
 }
 
 #[cfg(windows)]
 impl D3D11Renderer {
     pub fn new(hwnd: HWND, width: u32, height: u32) -> Result<Self> {
+        Self::new_for_outputs(
+            &[MonitorWindowTarget {
+                hwnd,
+                width,
+                height,
+            }],
+            1,
+        )
+    }
+
+    pub fn new_for_outputs(targets: &[MonitorWindowTarget], generation: u64) -> Result<Self> {
+        if targets.is_empty() {
+            bail!("D3D11Renderer::new_for_outputs requires at least one monitor target");
+        }
+
         info!(
-            "Initializing Direct3D 11 renderer for HWND: 0x{:X} ({}x{})...",
-            hwnd.0 as usize, width, height
+            "Initializing Direct3D 11 renderer for {} monitor output(s) (generation={})...",
+            targets.len(),
+            generation
         );
 
-        let width = if width == 0 { 1920 } else { width };
-        let height = if height == 0 { 1080 } else { height };
-
         unsafe {
-            // 1. Create D3D11 Device & Immediate Context
-            let mut device_opt: Option<ID3D11Device> = None;
-            let mut context_opt: Option<ID3D11DeviceContext> = None;
-            let mut feature_level = D3D_FEATURE_LEVEL_11_0;
-
-            D3D11CreateDevice(
-                None::<&IDXGIAdapter>,
-                D3D_DRIVER_TYPE_HARDWARE,
-                HMODULE::default(),
-                D3D11_CREATE_DEVICE_BGRA_SUPPORT,
-                Some(&[D3D_FEATURE_LEVEL_11_1, D3D_FEATURE_LEVEL_11_0]),
-                D3D11_SDK_VERSION,
-                Some(&mut device_opt),
-                Some(&mut feature_level),
-                Some(&mut context_opt),
-            )
-            .context("D3D11CreateDevice failed")?;
-
-            let device = device_opt.context("D3D11Device was null")?;
-            let context = context_opt.context("D3D11DeviceContext was null")?;
+            // 1. Create D3D11 Device & Immediate Context (preferring integrated GPU by default)
+            let (device, context, feature_level) = create_preferred_d3d11_device()?;
 
             // Enable multithread protection for concurrent decode and render threads
             if let Ok(multithread) = context.cast::<ID3D11Multithread>() {
@@ -225,52 +377,91 @@ impl D3D11Renderer {
                 feature_level
             );
 
-            // 2. Query DXGI Factory and create Flip Discard SwapChain
+            // 2. Query DXGI Factory and create per-monitor Flip Discard SwapChains
             let dxgi_device: IDXGIDevice = device.cast()?;
             let dxgi_adapter = dxgi_device.GetAdapter()?;
             let dxgi_factory: IDXGIFactory2 = dxgi_adapter.GetParent()?;
 
-            let swap_chain_desc = DXGI_SWAP_CHAIN_DESC1 {
-                Width: width,
-                Height: height,
-                Format: DXGI_FORMAT_B8G8R8A8_UNORM,
-                Stereo: false.into(),
-                SampleDesc: DXGI_SAMPLE_DESC {
-                    Count: 1,
-                    Quality: 0,
-                },
-                BufferUsage: DXGI_USAGE_RENDER_TARGET_OUTPUT,
-                BufferCount: 2, // Modern 2-buffer Flip Discard Ring
-                Scaling: DXGI_SCALING_STRETCH,
-                SwapEffect: DXGI_SWAP_EFFECT_FLIP_DISCARD,
-                AlphaMode: DXGI_ALPHA_MODE_UNSPECIFIED,
-                Flags: 0,
+            let mut outputs = Vec::with_capacity(targets.len());
+            for (idx, target) in targets.iter().enumerate() {
+                let w = if target.width == 0 {
+                    1920
+                } else {
+                    target.width
+                };
+                let h = if target.height == 0 {
+                    1080
+                } else {
+                    target.height
+                };
+
+                let swap_chain_desc = DXGI_SWAP_CHAIN_DESC1 {
+                    Width: w,
+                    Height: h,
+                    Format: DXGI_FORMAT_B8G8R8A8_UNORM,
+                    Stereo: false.into(),
+                    SampleDesc: DXGI_SAMPLE_DESC {
+                        Count: 1,
+                        Quality: 0,
+                    },
+                    BufferUsage: DXGI_USAGE_RENDER_TARGET_OUTPUT,
+                    BufferCount: 2, // Modern 2-buffer Flip Discard Ring
+                    Scaling: DXGI_SCALING_STRETCH,
+                    SwapEffect: DXGI_SWAP_EFFECT_FLIP_DISCARD,
+                    AlphaMode: DXGI_ALPHA_MODE_UNSPECIFIED,
+                    Flags: 0,
+                };
+
+                let swap_chain = dxgi_factory
+                    .CreateSwapChainForHwnd(&device, target.hwnd, &swap_chain_desc, None, None)
+                    .with_context(|| {
+                        format!(
+                            "CreateSwapChainForHwnd failed for output {} (HWND 0x{:X}, {}x{})",
+                            idx, target.hwnd.0 as usize, w, h
+                        )
+                    })?;
+
+                let _ = dxgi_factory.MakeWindowAssociation(target.hwnd, DXGI_MWA_NO_ALT_ENTER);
+
+                let back_buffer: ID3D11Texture2D = swap_chain.GetBuffer(0)?;
+                let mut rtv_opt: Option<ID3D11RenderTargetView> = None;
+                device.CreateRenderTargetView(&back_buffer, None, Some(&mut rtv_opt))?;
+                let rtv = rtv_opt.context("CreateRenderTargetView failed")?;
+
+                info!(
+                    "Initialized SwapChain output {}: HWND=0x{:X} ({}x{})",
+                    idx, target.hwnd.0 as usize, w, h
+                );
+
+                outputs.push(SwapChainOutput {
+                    hwnd: target.hwnd.0 as isize,
+                    swap_chain,
+                    render_target_view: Some(rtv),
+                    width: w,
+                    height: h,
+                });
+            }
+
+            // 3. Create UV transform constant buffer (16 bytes)
+            let initial_uv: [f32; 4] = [1.0, 1.0, 0.0, 0.0];
+            let cb_desc = D3D11_BUFFER_DESC {
+                ByteWidth: 16,
+                Usage: D3D11_USAGE_DEFAULT,
+                BindFlags: D3D11_BIND_CONSTANT_BUFFER.0 as u32,
+                CPUAccessFlags: 0,
+                MiscFlags: 0,
+                StructureByteStride: 0,
             };
-
-            let swap_chain = dxgi_factory
-                .CreateSwapChainForHwnd(&device, hwnd, &swap_chain_desc, None, None)
-                .context("CreateSwapChainForHwnd failed")?;
-
-            let _ = dxgi_factory.MakeWindowAssociation(hwnd, DXGI_MWA_NO_ALT_ENTER);
-
-            // 3. Create Render Target View for Back Buffer
-            let back_buffer: ID3D11Texture2D = swap_chain.GetBuffer(0)?;
-            let mut rtv_opt: Option<ID3D11RenderTargetView> = None;
-            device.CreateRenderTargetView(&back_buffer, None, Some(&mut rtv_opt))?;
-            let render_target_view = rtv_opt.context("CreateRenderTargetView failed")?;
-
-            // 4. Set Initial Viewport
-            let viewport = D3D11_VIEWPORT {
-                TopLeftX: 0.0,
-                TopLeftY: 0.0,
-                Width: width as f32,
-                Height: height as f32,
-                MinDepth: 0.0,
-                MaxDepth: 1.0,
+            let cb_init = D3D11_SUBRESOURCE_DATA {
+                pSysMem: initial_uv.as_ptr() as *const _,
+                SysMemPitch: 0,
+                SysMemSlicePitch: 0,
             };
-            context.RSSetViewports(Some(&[viewport]));
+            let mut cb_opt: Option<ID3D11Buffer> = None;
+            device.CreateBuffer(&cb_desc, Some(&cb_init), Some(&mut cb_opt))?;
+            let uv_cb = cb_opt.context("CreateBuffer (UV constant buffer) failed")?;
 
-            // 5. Create Linear Clamp Sampler
+            // 4. Create Linear Clamp Sampler
             let sampler_desc = D3D11_SAMPLER_DESC {
                 Filter: D3D11_FILTER_MIN_MAG_MIP_LINEAR,
                 AddressU: D3D11_TEXTURE_ADDRESS_CLAMP,
@@ -287,7 +478,7 @@ impl D3D11Renderer {
             device.CreateSamplerState(&sampler_desc, Some(&mut sampler_opt))?;
             let sampler = sampler_opt.context("CreateSamplerState failed")?;
 
-            // 6. Compile Shaders
+            // 5. Compile Shaders
             let vs_blob = compile_shader(VS_SOURCE, "main", "vs_5_0")?;
             let mut vs_opt: Option<ID3D11VertexShader> = None;
             device.CreateVertexShader(
@@ -324,14 +515,17 @@ impl D3D11Renderer {
             )?;
             let pixel_shader_rgba = ps_rgba_opt.context("CreatePixelShader (RGBA) failed")?;
 
-            info!("Direct3D 11 SwapChain (Flip Discard) & Shaders initialized successfully.");
+            info!(
+                "Direct3D 11 SwapChain(s) (Flip Discard) & Shaders initialized successfully across {} output(s).",
+                outputs.len()
+            );
 
             Ok(Self {
                 device,
                 context,
-                swap_chain,
-                render_target_view: Some(render_target_view),
+                outputs,
                 sampler,
+                uv_cb,
                 vertex_shader,
                 pixel_shader_nv12,
                 pixel_shader_rgba,
@@ -351,26 +545,66 @@ impl D3D11Renderer {
                 last_zero_copy_w: 0,
                 last_zero_copy_h: 0,
                 last_draw_kind: LastDrawKind::None,
-                width,
-                height,
+                generation,
             })
         }
     }
 
+    pub fn generation(&self) -> u64 {
+        self.generation
+    }
+
+    /// Check client rects of every monitor HWND and resize swapchains whose bounds changed.
+    pub fn sync_output_sizes(&mut self) -> Result<()> {
+        unsafe {
+            for out in &mut self.outputs {
+                let mut rc = RECT::default();
+                if GetClientRect(HWND(out.hwnd as *mut _), &mut rc).is_ok() {
+                    let win_w = (rc.right - rc.left) as u32;
+                    let win_h = (rc.bottom - rc.top) as u32;
+                    if win_w > 0 && win_h > 0 && (win_w != out.width || win_h != out.height) {
+                        self.context.OMSetRenderTargets(None, None);
+                        out.render_target_view = None;
+
+                        out.swap_chain.ResizeBuffers(
+                            2,
+                            win_w,
+                            win_h,
+                            DXGI_FORMAT_B8G8R8A8_UNORM,
+                            DXGI_SWAP_CHAIN_FLAG(0),
+                        )?;
+
+                        let back_buffer: ID3D11Texture2D = out.swap_chain.GetBuffer(0)?;
+                        let mut rtv_opt: Option<ID3D11RenderTargetView> = None;
+                        self.device.CreateRenderTargetView(
+                            &back_buffer,
+                            None,
+                            Some(&mut rtv_opt),
+                        )?;
+                        out.render_target_view =
+                            Some(rtv_opt.context("Re-creating RenderTargetView failed")?);
+                        out.width = win_w;
+                        out.height = win_h;
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
     pub fn resize(&mut self, width: u32, height: u32) -> Result<()> {
-        if width == 0 || height == 0 || (self.width == width && self.height == height) {
+        let Some(out) = self.outputs.first_mut() else {
+            return Ok(());
+        };
+        if width == 0 || height == 0 || (out.width == width && out.height == height) {
             return Ok(());
         }
 
-        self.width = width;
-        self.height = height;
-
         unsafe {
-            // Drop RTV before resizing swapchain buffers
             self.context.OMSetRenderTargets(None, None);
-            self.render_target_view = None;
+            out.render_target_view = None;
 
-            self.swap_chain.ResizeBuffers(
+            out.swap_chain.ResizeBuffers(
                 2,
                 width,
                 height,
@@ -378,47 +612,46 @@ impl D3D11Renderer {
                 DXGI_SWAP_CHAIN_FLAG(0),
             )?;
 
-            let back_buffer: ID3D11Texture2D = self.swap_chain.GetBuffer(0)?;
+            let back_buffer: ID3D11Texture2D = out.swap_chain.GetBuffer(0)?;
             let mut rtv_opt: Option<ID3D11RenderTargetView> = None;
             self.device
                 .CreateRenderTargetView(&back_buffer, None, Some(&mut rtv_opt))?;
-            self.render_target_view = Some(rtv_opt.context("Re-creating RenderTargetView failed")?);
-
-            let viewport = D3D11_VIEWPORT {
-                TopLeftX: 0.0,
-                TopLeftY: 0.0,
-                Width: width as f32,
-                Height: height as f32,
-                MinDepth: 0.0,
-                MaxDepth: 1.0,
-            };
-            self.context.RSSetViewports(Some(&[viewport]));
+            out.render_target_view = Some(rtv_opt.context("Re-creating RenderTargetView failed")?);
+            out.width = width;
+            out.height = height;
         }
 
         Ok(())
     }
 
     pub fn width(&self) -> u32 {
-        self.width
+        self.outputs.first().map_or(1920, |o| o.width)
     }
 
     pub fn height(&self) -> u32 {
-        self.height
+        self.outputs.first().map_or(1080, |o| o.height)
     }
 
-    /// Sets the pipeline state for `kind` and draws the full-screen triangle into the
-    /// current back buffer. Shared by every draw path and by `re_present_last_frame`.
+    /// Sets the pipeline state for `kind` and draws the full-screen triangle into each
+    /// monitor's swapchain back buffer with aspect-preserving `Fill` UV coordinates.
     unsafe fn draw_pipeline(&mut self, kind: LastDrawKind) -> Result<()> {
-        if self.render_target_view.is_none() {
-            bail!("Render target view not initialized");
-        }
-        let (ps, srvs): (&ID3D11PixelShader, [Option<ID3D11ShaderResourceView>; 2]) = match kind {
+        let (ps, srvs, src_w, src_h): (
+            &ID3D11PixelShader,
+            [Option<ID3D11ShaderResourceView>; 2],
+            u32,
+            u32,
+        ) = match kind {
             LastDrawKind::None => bail!("No previous frame has been drawn yet"),
             LastDrawKind::Rgba => {
                 if self.rgba_srv.is_none() {
                     bail!("RGBA texture not initialized");
                 }
-                (&self.pixel_shader_rgba, [self.rgba_srv.clone(), None])
+                (
+                    &self.pixel_shader_rgba,
+                    [self.rgba_srv.clone(), None],
+                    self.last_rgba_w,
+                    self.last_rgba_h,
+                )
             }
             LastDrawKind::Nv12 => {
                 if self.y_srv.is_none() || self.uv_srv.is_none() {
@@ -427,6 +660,8 @@ impl D3D11Renderer {
                 (
                     &self.pixel_shader_nv12,
                     [self.y_srv.clone(), self.uv_srv.clone()],
+                    self.last_video_w,
+                    self.last_video_h,
                 )
             }
             LastDrawKind::ZeroCopy => {
@@ -436,20 +671,51 @@ impl D3D11Renderer {
                 (
                     &self.pixel_shader_nv12,
                     [self.nv12_gpu_y_srv.clone(), self.nv12_gpu_uv_srv.clone()],
+                    self.last_zero_copy_w,
+                    self.last_zero_copy_h,
                 )
             }
         };
+
         let n = if kind == LastDrawKind::Rgba { 1 } else { 2 };
-        self.context
-            .OMSetRenderTargets(Some(std::slice::from_ref(&self.render_target_view)), None);
         self.context
             .IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
         self.context.VSSetShader(&self.vertex_shader, None);
+        self.context
+            .VSSetConstantBuffers(0, Some(&[Some(self.uv_cb.clone())]));
         self.context.PSSetShader(ps, None);
         self.context
             .PSSetSamplers(0, Some(&[Some(self.sampler.clone())]));
         self.context.PSSetShaderResources(0, Some(&srvs[..n]));
-        self.context.Draw(3, 0);
+
+        for out in &self.outputs {
+            if out.render_target_view.is_none() {
+                continue;
+            }
+            let uv_data = compute_fill_uv_transform(src_w, src_h, out.width, out.height);
+            self.context.UpdateSubresource(
+                &self.uv_cb,
+                0,
+                None,
+                uv_data.as_ptr() as *const _,
+                0,
+                0,
+            );
+
+            let viewport = D3D11_VIEWPORT {
+                TopLeftX: 0.0,
+                TopLeftY: 0.0,
+                Width: out.width as f32,
+                Height: out.height as f32,
+                MinDepth: 0.0,
+                MaxDepth: 1.0,
+            };
+            self.context.RSSetViewports(Some(&[viewport]));
+            self.context
+                .OMSetRenderTargets(Some(std::slice::from_ref(&out.render_target_view)), None);
+            self.context.Draw(3, 0);
+        }
+
         self.last_draw_kind = kind;
         Ok(())
     }
@@ -463,6 +729,7 @@ impl D3D11Renderer {
         self.present()
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub fn draw_nv12(
         &mut self,
         y_data: &[u8],
@@ -678,9 +945,11 @@ impl D3D11Renderer {
                 self.device.CreateTexture2D(&desc, None, Some(&mut tex))?;
                 let texture = tex.unwrap();
 
-                let mut y_srv_desc = D3D11_SHADER_RESOURCE_VIEW_DESC::default();
-                y_srv_desc.Format = DXGI_FORMAT_R8_UNORM;
-                y_srv_desc.ViewDimension = D3D11_SRV_DIMENSION_TEXTURE2D;
+                let mut y_srv_desc = D3D11_SHADER_RESOURCE_VIEW_DESC {
+                    Format: DXGI_FORMAT_R8_UNORM,
+                    ViewDimension: D3D11_SRV_DIMENSION_TEXTURE2D,
+                    ..Default::default()
+                };
                 y_srv_desc.Anonymous.Texture2D.MostDetailedMip = 0;
                 y_srv_desc.Anonymous.Texture2D.MipLevels = 1;
                 let mut y_srv: Option<ID3D11ShaderResourceView> = None;
@@ -690,9 +959,11 @@ impl D3D11Renderer {
                     Some(&mut y_srv),
                 )?;
 
-                let mut uv_srv_desc = D3D11_SHADER_RESOURCE_VIEW_DESC::default();
-                uv_srv_desc.Format = DXGI_FORMAT_R8G8_UNORM;
-                uv_srv_desc.ViewDimension = D3D11_SRV_DIMENSION_TEXTURE2D;
+                let mut uv_srv_desc = D3D11_SHADER_RESOURCE_VIEW_DESC {
+                    Format: DXGI_FORMAT_R8G8_UNORM,
+                    ViewDimension: D3D11_SRV_DIMENSION_TEXTURE2D,
+                    ..Default::default()
+                };
                 uv_srv_desc.Anonymous.Texture2D.MostDetailedMip = 0;
                 uv_srv_desc.Anonymous.Texture2D.MipLevels = 1;
                 let mut uv_srv: Option<ID3D11ShaderResourceView> = None;
@@ -729,11 +1000,15 @@ impl D3D11Renderer {
 
     pub fn present(&mut self) -> Result<()> {
         unsafe {
-            // Present with 1 = sync to display refresh rate (vsync)
-            self.swap_chain
-                .Present(1, DXGI_PRESENT(0))
-                .ok()
-                .context("SwapChain Present(1, 0) failed")?;
+            // Sync to VSync once on output 0, then flip secondary outputs immediately
+            // so multi-monitor systems do not block N * 16.6ms sequentially.
+            for (idx, out) in self.outputs.iter().enumerate() {
+                let sync_interval = if idx == 0 { 1 } else { 0 };
+                out.swap_chain
+                    .Present(sync_interval, DXGI_PRESENT(0))
+                    .ok()
+                    .with_context(|| format!("SwapChain Present failed on output {}", idx))?;
+            }
         }
         Ok(())
     }
@@ -750,5 +1025,51 @@ impl D3D11Renderer {
 
     pub fn re_present_last_frame(&mut self) -> Result<()> {
         bail!("D3D11Renderer is only supported on Windows targets");
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::compute_fill_uv_transform;
+
+    #[test]
+    fn test_fill_uv_transform_matching_aspect() {
+        assert_eq!(
+            compute_fill_uv_transform(3840, 2160, 1920, 1080),
+            [1.0, 1.0, 0.0, 0.0]
+        );
+        assert_eq!(
+            compute_fill_uv_transform(3840, 2160, 1280, 720),
+            [1.0, 1.0, 0.0, 0.0]
+        );
+    }
+
+    #[test]
+    fn test_fill_uv_transform_ultrawide_and_narrow_monitors() {
+        // 16:9 source on 4:3 monitor -> crop horizontally
+        let [sx, sy, ox, oy] = compute_fill_uv_transform(1920, 1080, 1600, 1200);
+        assert!((sx - 0.75).abs() < 1e-4);
+        assert_eq!(sy, 1.0);
+        assert!((ox - 0.125).abs() < 1e-4);
+        assert_eq!(oy, 0.0);
+
+        // 16:9 source on 21:9 ultrawide -> crop vertically
+        let [sx2, sy2, ox2, oy2] = compute_fill_uv_transform(1920, 1080, 2560, 1080);
+        assert_eq!(sx2, 1.0);
+        assert!((sy2 - 0.75).abs() < 1e-4);
+        assert_eq!(ox2, 0.0);
+        assert!((oy2 - 0.125).abs() < 1e-4);
+    }
+
+    #[test]
+    fn test_fill_uv_transform_zero_bounds() {
+        assert_eq!(
+            compute_fill_uv_transform(0, 1080, 1920, 1080),
+            [1.0, 1.0, 0.0, 0.0]
+        );
+        assert_eq!(
+            compute_fill_uv_transform(1920, 1080, 0, 0),
+            [1.0, 1.0, 0.0, 0.0]
+        );
     }
 }

@@ -76,6 +76,7 @@ pub struct GpuTextureResource {
     pub width: u32,
     pub height: u32,
     pub format: u32,
+    pub generation: u64,
     pub keeper: Option<Arc<dyn Any + Send + Sync>>,
 }
 
