@@ -163,3 +163,7 @@ RUST_LOG=info nativis --no-gui <video> 2>&1 | grep "NATIVIS DECODE"
 ```
 
 Pertanyaan yang masih terbuka: apakah angka 200–400 MB dibaca dari proses `nativis` (daemon) atau `plasmashell`? Jawabannya menentukan apakah perbaikan di daemon saja sudah cukup.
+
+---
+
+> **Update 2026-11-29:** Analisis lanjutan alur memori multi-monitor (Windows D3D11VA + Linux SHM/Qt), daftar 10 titik pemangkasan RAM, desain *pre-compiled whole video background cache*, evaluasi kompresi (`LZ4` vs `BCn`), serta analisis kesiapan `120/144 FPS` terdokumentasi di [`PERFORMANCE_AND_MEMORY_ROADMAP.md`](PERFORMANCE_AND_MEMORY_ROADMAP.md).
