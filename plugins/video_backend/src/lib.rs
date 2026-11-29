@@ -137,10 +137,6 @@ unsafe fn com_add_ref(ptr: *mut std::ffi::c_void) -> u32 {
     add_ref_fn(ptr)
 }
 
-fn software_thread_count() -> usize {
-    software_thread_count_for(0, 0)
-}
-
 /// A3b: Determine software decode thread count based on video resolution.
 /// Frame threading holds ~1.5× more frames per thread, so we cap threads
 /// for small resolutions to avoid RAM waste. Formula from MEMORY_ALLOCATION.md:
@@ -312,8 +308,8 @@ fn configure_hardware_decoder(
                                 if init_err == 0 {
                                     let decoder_device = ffi::av_buffer_ref(device_ref);
                                     if !decoder_device.is_null() {
-                                        // 4 extra surfaces in pool so holding frames in channel does not starve decoder
-                                        (*context.as_mut_ptr()).extra_hw_frames = 4;
+                                        // 3 extra surfaces in pool (last_handle + cached_frame + bounded(1))
+                                        (*context.as_mut_ptr()).extra_hw_frames = 3;
 
                                         let state = Box::new(HardwareDecodeState {
                                             device: device_ref,
@@ -778,6 +774,7 @@ impl MediaBackend for VideoBackend {
         if let (Some(res), Some(handle)) = (&self.resources, self.last_handle.take()) {
             res.free(handle);
         }
+        self.cached_frame = None;
         self.pending = None;
         self.resources = None;
         info!("VideoBackend: closed");
@@ -867,12 +864,11 @@ fn decoder_thread(
                     break;
                 }
             };
-        // A3b: get video resolution from codec parameters to select thread count.
+        // A3b: get video resolution from codec parameters to select software thread count if needed.
         let (stream_width, stream_height) = unsafe {
             let par = stream.parameters().as_ptr();
             ((*par).width as u32, (*par).height as u32)
         };
-        configure_software_threads(&mut context, stream_width, stream_height);
 
         let hardware_preference = if allow_hardware {
             preference
@@ -900,6 +896,13 @@ fn decoder_thread(
                 None
             }
         };
+
+        // Only enable FF_THREAD_FRAME multi-threading for software decoding.
+        // Hardware decode (D3D11VA/VAAPI) runs on GPU ASIC and FF_THREAD_FRAME inflates
+        // initial_pool_size by +thread_count surfaces (~50 MB at 4K) plus worker threads.
+        if hardware.is_none() {
+            configure_software_threads(&mut context, stream_width, stream_height);
+        }
 
         let mut decoder = match context.decoder().video() {
             Ok(decoder) => decoder,
@@ -939,10 +942,13 @@ fn decoder_thread(
             .as_ref()
             .map(|state| state.device_name)
             .unwrap_or("software");
+        let active_threads = if hardware.is_some() {
+            1
+        } else {
+            software_thread_count_for(stream_width, stream_height)
+        };
 
         // K2: Log decode mode and adapter info at info level (D7.3 — no silent fallbacks).
-        // On Windows, D3D11VA decode runs on GPU but frames are read back to CPU RAM
-        // (zero-copy path disabled in Phase 0 due to cross-device bug, see K1 comment).
         #[cfg(target_os = "windows")]
         {
             if let Some(state) = hardware.as_ref() {
@@ -959,7 +965,7 @@ fn decoder_thread(
                     tb.numerator(),
                     tb.denominator(),
                     mode_str,
-                    software_thread_count(),
+                    active_threads,
                 );
             } else {
                 warn!(
@@ -970,7 +976,7 @@ fn decoder_thread(
                     decoder_format,
                     tb.numerator(),
                     tb.denominator(),
-                    software_thread_count(),
+                    active_threads,
                 );
             }
         }
@@ -985,7 +991,7 @@ fn decoder_thread(
                     tb.numerator(),
                     tb.denominator(),
                     decoder_mode,
-                    software_thread_count(),
+                    active_threads,
                 );
             } else {
                 warn!(
@@ -996,7 +1002,7 @@ fn decoder_thread(
                     decoder_format,
                     tb.numerator(),
                     tb.denominator(),
-                    software_thread_count(),
+                    active_threads,
                 );
             }
         }
@@ -1373,8 +1379,7 @@ fn decoder_thread(
                 continue 'outer;
             }
 
-            // EOF — flush B-frames and seek to start without tearing down decoder/D3D11VA/pool.
-            decoder.flush();
+            // EOF — seek demuxer first, then flush codec buffers without tearing down D3D11VA/pool.
             if let Err(e) = ictx.seek(0, ..) {
                 warn!(
                     "[NATIVIS DECODE] EOF seek failed ({}); reopening container cleanly",
@@ -1382,6 +1387,7 @@ fn decoder_thread(
                 );
                 break 'loop_playback;
             }
+            decoder.flush();
             debug!("[NATIVIS DECODE] EOF — seeked to start for loop playback");
         }
     }
