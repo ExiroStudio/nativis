@@ -122,7 +122,8 @@ impl ResourceManager {
 
     /// Unregister and free a resource.
     pub fn free(&self, handle: ResourceHandle) {
-        self.resources.lock().unwrap().remove(&handle);
+        let removed = self.resources.lock().unwrap().remove(&handle);
+        drop(removed);
     }
 
     /// Reserved handle for the platform host GPU device descriptor.
