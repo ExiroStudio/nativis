@@ -4,38 +4,60 @@
 #include <QQuickItem>
 #include <QThread>
 #include <QAtomicInteger>
+#include <atomic>
+#include <cstddef>
+#include <cstdint>
 #include <QtGlobal>
 #include <QDebug>
 #include <QDateTime>
-
-extern "C" {
-    uint32_t nativis_version();
-    void*    nativis_create();
-    void     nativis_destroy(void* ctx);
-    bool     nativis_begin_frame(void* ctx, int width, int height);
-    uint8_t* nativis_get_pixels(void* ctx);
-    int      nativis_get_width(void* ctx);
-    int      nativis_get_height(void* ctx);
-    void     nativis_render(void* ctx);
-    void     nativis_end_frame(void* ctx);
-    uint64_t nativis_get_frame_id(void* ctx);  // Phase 1: frame change detection
-    uint64_t nativis_get_epoch(void* ctx);
-    uint64_t nativis_wait_frame(void* ctx, uint64_t last_seen_id, uint32_t timeout_ms); // Item 5: futex wait
-    void     nativis_wake(void* ctx);
-    void     nativis_resume_wait(void* ctx);
-
-    // Fase 5: Generic plane-based FFI
-    uint32_t nativis_get_format(void* ctx);
-    uint32_t nativis_get_plane_count(void* ctx);
-    uint8_t* nativis_get_plane(void* ctx, uint32_t index,
-                               uint32_t* out_stride, uint32_t* out_width, uint32_t* out_height);
-}
 
 // Protocol constants (must match nativis-protocol)
 #define NATIVIS_PROTOCOL_VERSION 4
 #define NATIVIS_FORMAT_RGBA8888  1
 #define NATIVIS_FORMAT_NV12      2
 #define NATIVIS_FORMAT_P010      3
+
+#define NATIVIS_FRAME_VIEW_ABI_VERSION        1
+#define NATIVIS_MAX_PLANES                    4
+#define NATIVIS_FRAME_STATUS_READY            1
+#define NATIVIS_FRAME_STATUS_NOT_READY        2
+#define NATIVIS_FRAME_STATUS_UNSUPPORTED_FORMAT 3
+#define NATIVIS_FRAME_STATUS_INVALID_ARGS     4
+
+struct NativisPlaneView {
+    const uint8_t* data;
+    size_t         len;
+    uint32_t       stride;
+    uint32_t       width;
+    uint32_t       height;
+    uint32_t       _pad;
+};
+
+struct NativisFrameView {
+    uint32_t         struct_size;
+    uint32_t         abi_version;
+    uint32_t         status;
+    uint32_t         format;
+    uint32_t         width;
+    uint32_t         height;
+    uint64_t         frame_id;
+    uint64_t         epoch;
+    uint32_t         plane_count;
+    uint32_t         _reserved;
+    NativisPlaneView planes[NATIVIS_MAX_PLANES];
+};
+
+extern "C" {
+    uint32_t nativis_version();
+    void*    nativis_create();
+    void     nativis_destroy(void* ctx);
+    uint32_t nativis_acquire_frame(void* ctx, uint32_t force_rgba, NativisFrameView* out_view);
+    void     nativis_end_frame(void* ctx);
+    uint64_t nativis_get_epoch(void* ctx);
+    uint64_t nativis_wait_frame(void* ctx, uint64_t last_seen_id, uint32_t timeout_ms); // Item 5: futex wait
+    void     nativis_wake(void* ctx);
+    void     nativis_resume_wait(void* ctx);
+}
 
 // ---------------------------------------------------------------------------
 // FrameWatcher — Phase 1 & Item 5
@@ -110,7 +132,15 @@ protected:
     void releaseResources() override;
 
 private:
+    enum class ActiveNodeKind {
+        None,
+        Placeholder,
+        Nv12,
+        Rgba
+    };
+
     void scheduleOrDeleteTextures(QQuickWindow *win);
+    QSGNode *ensureOpaquePlaceholderNode(QSGNode *oldNode, const QRectF &rect);
 
     void* m_runtimeCtx = nullptr;
 
@@ -124,11 +154,11 @@ private:
     int           m_texH      = 0;
 
     // Fase 6 — NV12 dual texture (uint32_t = GLuint, avoids GL header in .h)
-    uint32_t      m_yTex      = 0;
-    uint32_t      m_uvTex     = 0;
-    int           m_nv12W     = 0;  // tracked Y-plane width for realloc detection
-    int           m_nv12H     = 0;  // tracked Y-plane height for realloc detection
-    bool          m_nv12Active = false; // true when NV12 pipeline is in use
+    uint32_t       m_yTex      = 0;
+    uint32_t       m_uvTex     = 0;
+    int            m_nv12W     = 0;  // tracked Y-plane width for realloc detection
+    int            m_nv12H     = 0;  // tracked Y-plane height for realloc detection
+    ActiveNodeKind m_activeNodeKind = ActiveNodeKind::None;
 
     // Fase 7 — frame-id / epoch / geometry gating
     uint64_t      m_lastUploadedFrameId = UINT64_MAX;

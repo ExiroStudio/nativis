@@ -1,6 +1,8 @@
 #include "nativisitem.h"
 #include <QSGSimpleTextureNode>
+#include <QSGSimpleRectNode>
 #include <QQuickWindow>
+#include <QColor>
 #include <QImage>
 #include <QDebug>
 #include <QDateTime>
@@ -13,6 +15,13 @@
 #include <QSGMaterial>
 #include <QSGMaterialShader>
 #include <QRunnable>
+#include <climits>
+
+static_assert(sizeof(NativisPlaneView) == 32, "NativisPlaneView ABI size mismatch");
+static_assert(sizeof(NativisFrameView) == 176, "NativisFrameView ABI size mismatch");
+static_assert(offsetof(NativisFrameView, status) == 8, "NativisFrameView::status offset mismatch");
+static_assert(offsetof(NativisFrameView, frame_id) == 24, "NativisFrameView::frame_id offset mismatch");
+static_assert(offsetof(NativisFrameView, planes) == 48, "NativisFrameView::planes offset mismatch");
 
 // ───────────────────────────────────────────────────────────────────────────
 // Nv12Material + Nv12Shader — Fase 6
@@ -187,11 +196,29 @@ void NativisItem::scheduleOrDeleteTextures(QQuickWindow *win)
     m_nv12H = 0;
     m_texW = 0;
     m_texH = 0;
-    m_nv12Active = false;
+    m_activeNodeKind = ActiveNodeKind::None;
     m_lastUploadedFrameId = UINT64_MAX;
     m_lastUploadedEpoch = 0;
     m_lastRectW = 0;
     m_lastRectH = 0;
+}
+
+QSGNode *NativisItem::ensureOpaquePlaceholderNode(QSGNode *oldNode, const QRectF &rect)
+{
+    QSGSimpleRectNode *rectNode = nullptr;
+    if (oldNode && m_activeNodeKind == ActiveNodeKind::Placeholder) {
+        rectNode = static_cast<QSGSimpleRectNode *>(oldNode);
+        if (rect != rectNode->rect()) {
+            rectNode->setRect(rect);
+        }
+        return rectNode;
+    }
+    delete oldNode;
+    rectNode = new QSGSimpleRectNode(rect, QColor(0, 0, 0, 255));
+    m_activeNodeKind = ActiveNodeKind::Placeholder;
+    m_lastRectW = rect.width();
+    m_lastRectH = rect.height();
+    return rectNode;
 }
 
 void NativisItem::releaseResources()
@@ -299,10 +326,28 @@ QSGNode *NativisItem::updatePaintNode(QSGNode *oldNode, UpdatePaintNodeData *)
         return rect;
     };
 
-    // ── Acquire frame from runtime ─────────────────────────────────────────
-    if (!nativis_begin_frame(m_runtimeCtx, w, h)) {
-        return oldNode; // runtime not ready yet
-    }
+    const QRectF currentRect = resolveTargetRect(w, h);
+    auto keepLastOrPlaceholder = [&]() -> QSGNode * {
+        if (oldNode && (m_activeNodeKind == ActiveNodeKind::Nv12 || m_activeNodeKind == ActiveNodeKind::Rgba)) {
+            return oldNode;
+        }
+        return ensureOpaquePlaceholderNode(oldNode, currentRect);
+    };
+
+    static constexpr qint64 WARN_INTERVAL_MS = 5000;
+    auto warnRateLimited = [](qint64 &lastWarnMs, const char *contextMsg) {
+        const qint64 now = QDateTime::currentMSecsSinceEpoch();
+        if (now - lastWarnMs >= WARN_INTERVAL_MS) {
+            qWarning() << "NativisItem:" << contextMsg;
+            lastWarnMs = now;
+        }
+    };
+
+    // ── Acquire single-snapshot frame from runtime ─────────────────────────
+    NativisFrameView view{};
+    view.struct_size = static_cast<uint32_t>(sizeof(NativisFrameView));
+    view.abi_version = NATIVIS_FRAME_VIEW_ABI_VERSION;
+    const uint32_t acquireStatus = nativis_acquire_frame(m_runtimeCtx, forceRgba ? 1u : 0u, &view);
 
     struct NativisFrameGuard {
         void *ctx;
@@ -311,16 +356,27 @@ QSGNode *NativisItem::updatePaintNode(QSGNode *oldNode, UpdatePaintNodeData *)
         }
     } frameGuard{m_runtimeCtx};
 
-    // ── Fase 7: Frame-id / epoch / geometry gating ─────────────────────────
-    uint64_t currentFrameId = nativis_get_frame_id(m_runtimeCtx);
-    uint64_t currentEpoch = nativis_get_epoch(m_runtimeCtx);
-    QRectF currentRect = resolveTargetRect(w, h);
+    if (acquireStatus != NATIVIS_FRAME_STATUS_READY) {
+        if (acquireStatus == NATIVIS_FRAME_STATUS_UNSUPPORTED_FORMAT) {
+            static qint64 lastUnsupWarnMs = 0;
+            warnRateLimited(lastUnsupWarnMs, "unsupported SHM pixel format; retaining previous frame");
+        } else if (acquireStatus == NATIVIS_FRAME_STATUS_INVALID_ARGS) {
+            static qint64 lastAbiWarnMs = 0;
+            warnRateLimited(lastAbiWarnMs, "nativis_acquire_frame returned INVALID_ARGS (ABI/context mismatch)");
+        }
+        return keepLastOrPlaceholder();
+    }
 
-    if (currentFrameId == m_lastUploadedFrameId
-        && currentEpoch == m_lastUploadedEpoch
-        && oldNode != nullptr) {
+    // ── Fase 7: Frame-id / epoch / geometry gating ─────────────────────────
+    const uint64_t currentFrameId = view.frame_id;
+    const uint64_t currentEpoch = view.epoch;
+
+    if (oldNode != nullptr
+        && (m_activeNodeKind == ActiveNodeKind::Nv12 || m_activeNodeKind == ActiveNodeKind::Rgba)
+        && currentFrameId == m_lastUploadedFrameId
+        && currentEpoch == m_lastUploadedEpoch) {
         if (currentRect.width() != m_lastRectW || currentRect.height() != m_lastRectH) {
-            if (m_nv12Active) {
+            if (m_activeNodeKind == ActiveNodeKind::Nv12) {
                 auto *geoNode = static_cast<QSGGeometryNode *>(oldNode);
                 QSGGeometry::updateTexturedRectGeometry(geoNode->geometry(), currentRect, QRectF(0, 0, 1, 1));
                 geoNode->markDirty(QSGNode::DirtyGeometry);
@@ -334,40 +390,55 @@ QSGNode *NativisItem::updatePaintNode(QSGNode *oldNode, UpdatePaintNodeData *)
         return oldNode; // no new frame — skip upload
     }
 
-    // ── Detect format ──────────────────────────────────────────────────────
-    uint32_t format = nativis_get_format(m_runtimeCtx);
-    if (forceRgba && format == NATIVIS_FORMAT_NV12) {
-        format = NATIVIS_FORMAT_RGBA8888;
-    }
-
     // ── NV12 path (Fase 6) ─────────────────────────────────────────────────
-    if (format == NATIVIS_FORMAT_NV12) {
-        uint32_t yStride = 0, yW = 0, yH = 0;
-        uint8_t* yData = nativis_get_plane(m_runtimeCtx, 0, &yStride, &yW, &yH);
-
-        uint32_t uvStride = 0, uvW = 0, uvH = 0;
-        uint8_t* uvData = nativis_get_plane(m_runtimeCtx, 1, &uvStride, &uvW, &uvH);
-
-        nativis_render(m_runtimeCtx);
-
-        if (!yData || !uvData || yW == 0 || yH == 0) {
-            qDebug() << "[nativis-debug] updatePaintNode: plane data not ready, frameId=" << currentFrameId
-                      << "yData=" << (void*)yData << "uvData=" << (void*)uvData
-                      << "t=" << QDateTime::currentMSecsSinceEpoch();
-            return oldNode;
+    if (view.format == NATIVIS_FORMAT_NV12) {
+        static qint64 lastNv12WarnMs = 0;
+        if (view.plane_count < 2) {
+            warnRateLimited(lastNv12WarnMs, "NV12 frame reported fewer than 2 planes; skipping upload");
+            return keepLastOrPlaceholder();
         }
 
-        int realW = static_cast<int>(yW);
-        int realH = static_cast<int>(yH);
+        const NativisPlaneView &yPlane = view.planes[0];
+        const NativisPlaneView &uvPlane = view.planes[1];
+
+        if (!yPlane.data || !uvPlane.data
+            || yPlane.width == 0 || yPlane.height == 0
+            || uvPlane.width == 0 || uvPlane.height == 0
+            || yPlane.width > static_cast<uint32_t>(INT_MAX)
+            || yPlane.height > static_cast<uint32_t>(INT_MAX)
+            || uvPlane.width > static_cast<uint32_t>(INT_MAX)
+            || uvPlane.height > static_cast<uint32_t>(INT_MAX)
+            || yPlane.stride > static_cast<uint32_t>(INT_MAX)
+            || (uvPlane.stride / 2) > static_cast<uint32_t>(INT_MAX)) {
+            warnRateLimited(lastNv12WarnMs, "NV12 plane dimensions/pointers invalid; skipping upload");
+            return keepLastOrPlaceholder();
+        }
+
+        const size_t yRequired = static_cast<size_t>(yPlane.stride) * static_cast<size_t>(yPlane.height);
+        const size_t uvRequired = static_cast<size_t>(uvPlane.stride) * static_cast<size_t>(uvPlane.height);
+        if (yPlane.stride < yPlane.width
+            || yPlane.len < yRequired
+            || (uvPlane.stride % 2) != 0
+            || (uvPlane.stride / 2) < uvPlane.width
+            || uvPlane.len < uvRequired) {
+            warnRateLimited(lastNv12WarnMs, "NV12 plane stride/length invariant failed; skipping upload");
+            return keepLastOrPlaceholder();
+        }
+
+        const int realW = static_cast<int>(yPlane.width);
+        const int realH = static_cast<int>(yPlane.height);
+        const int uvWidth = static_cast<int>(uvPlane.width);
+        const int uvHeight = static_cast<int>(uvPlane.height);
+        const GLint yRowLen = (yPlane.stride == yPlane.width) ? 0 : static_cast<GLint>(yPlane.stride);
+        const GLint uvRowLen = (uvPlane.stride == uvPlane.width * 2) ? 0 : static_cast<GLint>(uvPlane.stride / 2);
 
         QOpenGLContext *glCtx = QOpenGLContext::currentContext();
         if (!glCtx) {
-            qDebug() << "[nativis-debug] updatePaintNode: glCtx==null, frameId=" << currentFrameId
-                      << "t=" << QDateTime::currentMSecsSinceEpoch();
-            return oldNode;
+            static qint64 lastNoGlWarnMs = 0;
+            warnRateLimited(lastNoGlWarnMs, "QOpenGLContext::currentContext() is null; skipping NV12 upload");
+            return keepLastOrPlaceholder();
         }
 
-        const bool wasNv12Active = m_nv12Active;
         QOpenGLFunctions *f = glCtx->functions();
 
         struct GlStateGuard {
@@ -389,7 +460,7 @@ QSGNode *NativisItem::updatePaintNode(QSGNode *oldNode, UpdatePaintNodeData *)
         } glGuard(f, win);
 
         // ── Allocate or reallocate GL textures on resolution change ──
-        bool needsRealloc = (m_yTex == 0) || (realW != m_nv12W) || (realH != m_nv12H);
+        const bool needsRealloc = (m_yTex == 0) || (realW != m_nv12W) || (realH != m_nv12H);
         if (needsRealloc) {
             if (m_yTex)  f->glDeleteTextures(1, &m_yTex);
             if (m_uvTex) f->glDeleteTextures(1, &m_uvTex);
@@ -402,13 +473,11 @@ QSGNode *NativisItem::updatePaintNode(QSGNode *oldNode, UpdatePaintNodeData *)
             f->glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
             f->glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
             f->glPixelStorei(GL_UNPACK_ALIGNMENT, 1);
-            f->glPixelStorei(GL_UNPACK_ROW_LENGTH, yStride);
+            f->glPixelStorei(GL_UNPACK_ROW_LENGTH, yRowLen);
             f->glTexImage2D(GL_TEXTURE_2D, 0, GL_R8, realW, realH, 0,
-                           GL_RED, GL_UNSIGNED_BYTE, yData);
+                           GL_RED, GL_UNSIGNED_BYTE, yPlane.data);
 
             // UV texture: GL_RG8 (2 bytes per pixel, half resolution)
-            int uvWidth  = static_cast<int>(uvW);
-            int uvHeight = static_cast<int>(uvH);
             f->glGenTextures(1, &m_uvTex);
             f->glBindTexture(GL_TEXTURE_2D, m_uvTex);
             f->glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
@@ -416,9 +485,9 @@ QSGNode *NativisItem::updatePaintNode(QSGNode *oldNode, UpdatePaintNodeData *)
             f->glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
             f->glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
             f->glPixelStorei(GL_UNPACK_ALIGNMENT, 1);
-            f->glPixelStorei(GL_UNPACK_ROW_LENGTH, uvStride / 2);
+            f->glPixelStorei(GL_UNPACK_ROW_LENGTH, uvRowLen);
             f->glTexImage2D(GL_TEXTURE_2D, 0, GL_RG8, uvWidth, uvHeight, 0,
-                           GL_RG, GL_UNSIGNED_BYTE, uvData);
+                           GL_RG, GL_UNSIGNED_BYTE, uvPlane.data);
 
             f->glPixelStorei(GL_UNPACK_ROW_LENGTH, 0);
             f->glPixelStorei(GL_UNPACK_ALIGNMENT, 4);
@@ -428,27 +497,24 @@ QSGNode *NativisItem::updatePaintNode(QSGNode *oldNode, UpdatePaintNodeData *)
         } else {
             f->glBindTexture(GL_TEXTURE_2D, m_yTex);
             f->glPixelStorei(GL_UNPACK_ALIGNMENT, 1);
-            f->glPixelStorei(GL_UNPACK_ROW_LENGTH, yStride);
+            f->glPixelStorei(GL_UNPACK_ROW_LENGTH, yRowLen);
             f->glTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, realW, realH,
-                              GL_RED, GL_UNSIGNED_BYTE, yData);
+                              GL_RED, GL_UNSIGNED_BYTE, yPlane.data);
 
-            int uvWidth  = static_cast<int>(uvW);
-            int uvHeight = static_cast<int>(uvH);
             f->glBindTexture(GL_TEXTURE_2D, m_uvTex);
-            f->glPixelStorei(GL_UNPACK_ROW_LENGTH, uvStride / 2);
+            f->glPixelStorei(GL_UNPACK_ROW_LENGTH, uvRowLen);
             f->glTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, uvWidth, uvHeight,
-                              GL_RG, GL_UNSIGNED_BYTE, uvData);
+                              GL_RG, GL_UNSIGNED_BYTE, uvPlane.data);
 
             f->glPixelStorei(GL_UNPACK_ROW_LENGTH, 0);
             f->glPixelStorei(GL_UNPACK_ALIGNMENT, 4);
         }
-        m_nv12Active = true;
 
         // ── Build / reuse scene graph node with NV12 material ──────────
-        QSGGeometryNode *geoNode = static_cast<QSGGeometryNode *>(oldNode);
+        QSGGeometryNode *geoNode = nullptr;
         Nv12Material *material = nullptr;
 
-        if (!geoNode || !wasNv12Active) {
+        if (!oldNode || m_activeNodeKind != ActiveNodeKind::Nv12) {
             delete oldNode;
 
             geoNode = new QSGGeometryNode;
@@ -461,13 +527,15 @@ QSGNode *NativisItem::updatePaintNode(QSGNode *oldNode, UpdatePaintNodeData *)
             geoNode->setMaterial(material);
             geoNode->setFlag(QSGNode::OwnsMaterial);
         } else {
+            geoNode = static_cast<QSGGeometryNode *>(oldNode);
             material = static_cast<Nv12Material *>(geoNode->material());
         }
+        m_activeNodeKind = ActiveNodeKind::Nv12;
 
         material->yTexture  = m_yTex;
         material->uvTexture = m_uvTex;
 
-        QRectF rect = resolveTargetRect(realW, realH);
+        const QRectF rect = resolveTargetRect(realW, realH);
         QSGGeometry::updateTexturedRectGeometry(geoNode->geometry(), rect, QRectF(0, 0, 1, 1));
         geoNode->markDirty(QSGNode::DirtyGeometry | QSGNode::DirtyMaterial);
 
@@ -494,49 +562,77 @@ QSGNode *NativisItem::updatePaintNode(QSGNode *oldNode, UpdatePaintNodeData *)
         return geoNode;
     }
 
-    // ── RGBA fallback path (image_backend, or format not NV12) ────────────
-    const bool wasNv12ActiveRgba = m_nv12Active;
-    m_nv12Active = false;
-
-    uint8_t* pixels = nativis_get_pixels(m_runtimeCtx);
-    nativis_render(m_runtimeCtx);
-
-    int realW = nativis_get_width(m_runtimeCtx);
-    int realH = nativis_get_height(m_runtimeCtx);
-    if (realW <= 0) realW = w;
-    if (realH <= 0) realH = h;
-
-    if (!pixels) return oldNode;
-
-    // ── Build / reuse scene graph node ────────────────────────────────────
-    QSGSimpleTextureNode *node = wasNv12ActiveRgba ? nullptr : static_cast<QSGSimpleTextureNode *>(oldNode);
-    if (!node) {
-        if (wasNv12ActiveRgba) {
-            delete oldNode;
+    // ── RGBA path (image_backend or forced RGBA conversion) ───────────────
+    if (view.format == NATIVIS_FORMAT_RGBA8888) {
+        static qint64 lastRgbaWarnMs = 0;
+        if (view.plane_count < 1) {
+            warnRateLimited(lastRgbaWarnMs, "RGBA frame reported 0 planes; skipping upload");
+            return keepLastOrPlaceholder();
         }
-        node = new QSGSimpleTextureNode();
-        node->setFiltering(QSGTexture::Linear);
-    }
 
-    // ── Phase 2: persistent texture ───────────────────────────────────────
-    bool needsNewTexture = (m_texture == nullptr)
-                        || (realW != m_texW)
-                        || (realH != m_texH);
+        const NativisPlaneView &rgbaPlane = view.planes[0];
+        if (!rgbaPlane.data
+            || rgbaPlane.width == 0 || rgbaPlane.height == 0
+            || rgbaPlane.width > static_cast<uint32_t>(INT_MAX)
+            || rgbaPlane.height > static_cast<uint32_t>(INT_MAX)
+            || rgbaPlane.stride > static_cast<uint32_t>(INT_MAX)
+            || (rgbaPlane.stride / 4) > static_cast<uint32_t>(INT_MAX)) {
+            warnRateLimited(lastRgbaWarnMs, "RGBA plane dimensions/pointer invalid; skipping upload");
+            return keepLastOrPlaceholder();
+        }
 
-    if (needsNewTexture) {
-        delete m_texture;
-        m_texture = nullptr;
+        const size_t minRowBytes = static_cast<size_t>(rgbaPlane.width) * 4;
+        const size_t tightBytes = minRowBytes * static_cast<size_t>(rgbaPlane.height);
+        const size_t strideBytes = static_cast<size_t>(rgbaPlane.stride) * static_cast<size_t>(rgbaPlane.height);
+        if ((rgbaPlane.stride % 4) != 0
+            || static_cast<size_t>(rgbaPlane.stride) < minRowBytes
+            || rgbaPlane.len < tightBytes
+            || rgbaPlane.len < strideBytes) {
+            warnRateLimited(lastRgbaWarnMs, "RGBA plane stride/length invariant failed; skipping upload");
+            return keepLastOrPlaceholder();
+        }
 
-        QImage img(pixels, realW, realH, realW * 4, QImage::Format_RGBA8888);
-        m_texture = win->createTextureFromImage(img);
-        m_texW = realW;
-        m_texH = realH;
+        const int realW = static_cast<int>(rgbaPlane.width);
+        const int realH = static_cast<int>(rgbaPlane.height);
+        const GLint rgbaRowLen = (static_cast<size_t>(rgbaPlane.stride) == minRowBytes)
+            ? 0
+            : static_cast<GLint>(rgbaPlane.stride / 4);
 
-        node->setTexture(m_texture);
-        node->setOwnsTexture(false);
-    } else {
-        QOpenGLContext *glCtx = QOpenGLContext::currentContext();
-        if (glCtx) {
+        // ── Phase 2: persistent texture ───────────────────────────────────
+        const bool needsNewTexture = (m_texture == nullptr)
+                                  || (realW != m_texW)
+                                  || (realH != m_texH);
+
+        if (!needsNewTexture && !QOpenGLContext::currentContext()) {
+            static qint64 lastNoGlRgbaWarnMs = 0;
+            warnRateLimited(lastNoGlRgbaWarnMs, "QOpenGLContext::currentContext() is null; skipping RGBA update");
+            return keepLastOrPlaceholder();
+        }
+
+        // ── Build / reuse scene graph node ────────────────────────────────
+        QSGSimpleTextureNode *node = nullptr;
+        if (!oldNode || m_activeNodeKind != ActiveNodeKind::Rgba) {
+            delete oldNode;
+            node = new QSGSimpleTextureNode();
+            node->setFiltering(QSGTexture::Linear);
+        } else {
+            node = static_cast<QSGSimpleTextureNode *>(oldNode);
+        }
+        m_activeNodeKind = ActiveNodeKind::Rgba;
+
+        if (needsNewTexture) {
+            delete m_texture;
+            m_texture = nullptr;
+
+            QImage img(rgbaPlane.data, realW, realH, static_cast<int>(rgbaPlane.stride), QImage::Format_RGBA8888);
+            m_texture = win->createTextureFromImage(img);
+            m_texW = realW;
+            m_texH = realH;
+
+            node->setTexture(m_texture);
+            node->setOwnsTexture(false);
+        } else {
+            QOpenGLContext *glCtx = QOpenGLContext::currentContext();
             QOpenGLFunctions *f = glCtx->functions();
             GLint prevActiveTex = GL_TEXTURE0;
             GLint prevTex = 0;
@@ -546,44 +642,52 @@ QSGNode *NativisItem::updatePaintNode(QSGNode *oldNode, UpdatePaintNodeData *)
 
             GLuint texId = static_cast<GLuint>(m_texture->textureId());
             f->glBindTexture(GL_TEXTURE_2D, texId);
+            f->glPixelStorei(GL_UNPACK_ALIGNMENT, 4);
+            f->glPixelStorei(GL_UNPACK_ROW_LENGTH, rgbaRowLen);
             f->glTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0,
                                realW, realH,
                                GL_RGBA, GL_UNSIGNED_BYTE,
-                               pixels);
+                               rgbaPlane.data);
+            f->glPixelStorei(GL_UNPACK_ROW_LENGTH, 0);
             node->markDirty(QSGNode::DirtyMaterial);
 
             f->glBindTexture(GL_TEXTURE_2D, prevTex);
             f->glActiveTexture(prevActiveTex);
             win->resetOpenGLState();
+
+            if (node->texture() != m_texture) {
+                node->setTexture(m_texture);
+                node->setOwnsTexture(false);
+            }
         }
-        if (node->texture() != m_texture) {
-            node->setTexture(m_texture);
-            node->setOwnsTexture(false);
+
+        const QRectF rect = resolveTargetRect(realW, realH);
+        node->setRect(rect);
+
+        m_lastUploadedFrameId = currentFrameId;
+        m_lastUploadedEpoch = currentEpoch;
+        m_lastRectW = rect.width();
+        m_lastRectH = rect.height();
+
+        if (timingDebug) {
+            static qint64 lastLog = 0;
+            static int frameCount = 0;
+            frameCount++;
+            qint64 now = QDateTime::currentMSecsSinceEpoch();
+            if (now - lastLog >= 1000) {
+                qDebug() << "[NATIVIS TIMING] frameId=" << currentFrameId
+                         << "paintUs=" << timingTimer.nsecsElapsed() / 1000
+                         << "format=RGBA"
+                         << "fps=" << frameCount;
+                frameCount = 0;
+                lastLog = now;
+            }
         }
+
+        return node;
     }
 
-    QRectF rect = resolveTargetRect(realW, realH);
-    node->setRect(rect);
-
-    m_lastUploadedFrameId = currentFrameId;
-    m_lastUploadedEpoch = currentEpoch;
-    m_lastRectW = rect.width();
-    m_lastRectH = rect.height();
-
-    if (timingDebug) {
-        static qint64 lastLog = 0;
-        static int frameCount = 0;
-        frameCount++;
-        qint64 now = QDateTime::currentMSecsSinceEpoch();
-        if (now - lastLog >= 1000) {
-            qDebug() << "[NATIVIS TIMING] frameId=" << currentFrameId
-                     << "paintUs=" << timingTimer.nsecsElapsed() / 1000
-                     << "format=RGBA"
-                     << "fps=" << frameCount;
-            frameCount = 0;
-            lastLog = now;
-        }
-    }
-
-    return node;
+    static qint64 lastUnknownFmtWarnMs = 0;
+    warnRateLimited(lastUnknownFmtWarnMs, "unexpected frame format after READY status; retaining previous frame");
+    return keepLastOrPlaceholder();
 }

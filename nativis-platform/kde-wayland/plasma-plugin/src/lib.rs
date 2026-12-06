@@ -2,10 +2,87 @@
 
 use nativis_protocol::{NativisAttachment, NativisFrameHeader, NATIVIS_ATTACHMENT_USAGE_COLOR};
 use nativis_transport_shm::{ShmSurface, SurfaceOps};
-use std::os::raw::{c_int, c_void};
+use std::os::raw::c_void;
 use std::ptr;
-use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+pub const NATIVIS_FRAME_VIEW_ABI_VERSION: u32 = 1;
+pub const NATIVIS_MAX_PLANES: usize = 4;
+
+pub const NATIVIS_FRAME_STATUS_READY: u32 = 1;
+pub const NATIVIS_FRAME_STATUS_NOT_READY: u32 = 2;
+pub const NATIVIS_FRAME_STATUS_UNSUPPORTED_FORMAT: u32 = 3;
+pub const NATIVIS_FRAME_STATUS_INVALID_ARGS: u32 = 4;
+
+/// Bounded wait for a writer's seqlock odd window (~12.4 MB 4K NV12 copy takes ~0.6–1.5 ms).
+const MAX_SEQLOCK_RETRY: Duration = Duration::from_millis(2);
+const MAX_SEQLOCK_SPINS: u32 = 64;
+const MAX_ATTACHMENT_SLOTS: usize = 8;
+
+#[repr(C)]
+#[derive(Debug, Clone, Copy)]
+pub struct NativisPlaneView {
+    pub data: *const u8,
+    pub len: usize,
+    pub stride: u32,
+    pub width: u32,
+    pub height: u32,
+    pub _pad: u32,
+}
+
+impl Default for NativisPlaneView {
+    fn default() -> Self {
+        Self {
+            data: ptr::null(),
+            len: 0,
+            stride: 0,
+            width: 0,
+            height: 0,
+            _pad: 0,
+        }
+    }
+}
+
+/// Versioned POD snapshot returned atomically by `nativis_acquire_frame`.
+///
+/// All fields (`format`, `width`, `height`, `frame_id`, `epoch`, and every plane's
+/// `data`/`len`/`stride`/`width`/`height`) originate from a single validated seqlock
+/// snapshot and remain pinned until `nativis_end_frame`.
+#[repr(C)]
+#[derive(Debug, Clone, Copy)]
+pub struct NativisFrameView {
+    pub struct_size: u32,
+    pub abi_version: u32,
+    pub status: u32,
+    pub format: u32,
+    pub width: u32,
+    pub height: u32,
+    pub frame_id: u64,
+    pub epoch: u64,
+    pub plane_count: u32,
+    pub _reserved: u32,
+    pub planes: [NativisPlaneView; NATIVIS_MAX_PLANES],
+}
+
+impl NativisFrameView {
+    pub fn empty() -> Self {
+        Self {
+            struct_size: std::mem::size_of::<Self>() as u32,
+            abi_version: NATIVIS_FRAME_VIEW_ABI_VERSION,
+            status: NATIVIS_FRAME_STATUS_NOT_READY,
+            format: 0,
+            width: 0,
+            height: 0,
+            frame_id: 0,
+            epoch: 0,
+            plane_count: 0,
+            _reserved: 0,
+            planes: [NativisPlaneView::default(); NATIVIS_MAX_PLANES],
+        }
+    }
+}
 
 #[no_mangle]
 pub extern "C" fn nativis_version() -> u32 {
@@ -28,8 +105,6 @@ pub struct NativisConsumer {
     last_frame_id: AtomicU64,
     fallback_buffer: Mutex<Arc<Vec<u8>>>,
     pinned_fallback: Mutex<Option<Arc<Vec<u8>>>>,
-    width: AtomicUsize,
-    height: AtomicUsize,
     stopped: AtomicBool,
     fstat_count: AtomicU64,
     version_warned: AtomicBool,
@@ -52,7 +127,7 @@ unsafe fn read_header_snapshot(ptr: *const u8) -> Option<NativisFrameHeader> {
     if magic != nativis_protocol::NATIVIS_MAGIC {
         return None;
     }
-    for _ in 0..5 {
+    for _ in 0..32 {
         let seq1 = std::ptr::read_volatile(&(*header_ptr).sequence);
         if seq1 & 1 != 0 {
             core::hint::spin_loop();
@@ -224,8 +299,6 @@ impl NativisConsumer {
             last_frame_id: AtomicU64::new(0),
             fallback_buffer: Mutex::new(Arc::new(Vec::new())),
             pinned_fallback: Mutex::new(None),
-            width: AtomicUsize::new(0),
-            height: AtomicUsize::new(0),
             stopped: AtomicBool::new(false),
             fstat_count: AtomicU64::new(0),
             version_warned: AtomicBool::new(false),
@@ -237,19 +310,36 @@ impl NativisConsumer {
         self.fstat_count.load(Ordering::Relaxed)
     }
 
-    fn active_shm(&self) -> Option<Arc<ShmSurface>> {
-        if self.in_frame.load(Ordering::Acquire) {
-            if let Ok(pinned) = self.pinned_shm.lock() {
-                if let Some(surface) = pinned.as_ref() {
-                    return Some(surface.clone());
-                }
-            }
+    fn clear_frame_pins(&self) {
+        self.in_frame.store(false, Ordering::Release);
+        if let Ok(mut pin) = self.pinned_shm.lock() {
+            *pin = None;
         }
-        let shm = self.get_shm()?;
-        if let Ok(mut pinned) = self.pinned_shm.lock() {
-            *pinned = Some(shm.clone());
+        if let Ok(mut pin) = self.pinned_fallback.lock() {
+            *pin = None;
         }
-        Some(shm)
+    }
+
+    fn reopen_shm(&self) -> Option<Arc<ShmSurface>> {
+        let mut guard = self.shm.lock().ok()?;
+        *guard = None;
+        let now = monotonic_ms();
+        self.last_shm_attempt.store(now, Ordering::Relaxed);
+        if let Ok(surface) = ShmSurface::new(&self.shm_name, 0, false) {
+            let (epoch, frame_id) = Self::read_session_metadata(&surface);
+            self.last_validate_ms.store(now, Ordering::Relaxed);
+            self.last_observed_frame_id
+                .store(frame_id, Ordering::Relaxed);
+            self.version_warned.store(false, Ordering::Relaxed);
+            let arc = Arc::new(surface);
+            *guard = Some(SurfaceSession {
+                surface: Arc::clone(&arc),
+                epoch,
+            });
+            Some(arc)
+        } else {
+            None
+        }
     }
 
     fn get_shm(&self) -> Option<Arc<ShmSurface>> {
@@ -411,190 +501,334 @@ pub extern "C" fn nativis_destroy(ctx: *mut c_void) {
     }
 }
 
+fn reset_view_output(view: &mut NativisFrameView, status: u32) {
+    view.struct_size = std::mem::size_of::<NativisFrameView>() as u32;
+    view.abi_version = NATIVIS_FRAME_VIEW_ABI_VERSION;
+    view.status = status;
+    view.format = 0;
+    view.width = 0;
+    view.height = 0;
+    view.frame_id = 0;
+    view.epoch = 0;
+    view.plane_count = 0;
+    view._reserved = 0;
+    view.planes = [NativisPlaneView::default(); NATIVIS_MAX_PLANES];
+}
+
+/// Acquires a single, seqlock-consistent frame snapshot into `out_view`.
+///
+/// Enforces Invariants 1–4:
+/// - All fields originate from one validated seqlock header + attachment snapshot.
+/// - Every returned plane has `len >= stride * height` and lies strictly within the
+///   mapped SHM region (or pinned conversion buffer).
+/// - Pinned `Arc<ShmSurface>` / `Arc<Vec<u8>>` stay alive until `nativis_end_frame`.
+/// - On `NotReady` / error, pins are cleared and `out_view.status` describes the reason.
 #[no_mangle]
-pub extern "C" fn nativis_begin_frame(ctx: *mut c_void, width: c_int, height: c_int) -> bool {
-    if ctx.is_null() || width <= 0 || height <= 0 {
-        return false;
+pub extern "C" fn nativis_acquire_frame(
+    ctx: *mut c_void,
+    force_rgba: u32,
+    out_view: *mut NativisFrameView,
+) -> u32 {
+    if out_view.is_null() {
+        return NATIVIS_FRAME_STATUS_INVALID_ARGS;
     }
+
+    let view = unsafe { &mut *out_view };
+    let expected_size = std::mem::size_of::<NativisFrameView>() as u32;
+    if view.struct_size < expected_size || view.abi_version != NATIVIS_FRAME_VIEW_ABI_VERSION {
+        if view.struct_size >= 12 {
+            view.status = NATIVIS_FRAME_STATUS_INVALID_ARGS;
+        }
+        return NATIVIS_FRAME_STATUS_INVALID_ARGS;
+    }
+
+    reset_view_output(view, NATIVIS_FRAME_STATUS_NOT_READY);
+
+    if ctx.is_null() {
+        view.status = NATIVIS_FRAME_STATUS_INVALID_ARGS;
+        return NATIVIS_FRAME_STATUS_INVALID_ARGS;
+    }
+
     let runtime = unsafe { &*(ctx as *const NativisConsumer) };
-    runtime.stopped.store(false, Ordering::SeqCst);
-    runtime.width.store(width as usize, Ordering::Relaxed);
-    runtime.height.store(height as usize, Ordering::Relaxed);
-    if let Ok(mut pin) = runtime.pinned_fallback.lock() {
-        *pin = None;
-    }
-    let shm = runtime.get_shm();
+    runtime.clear_frame_pins();
+
+    let mut shm = match runtime.get_shm() {
+        Some(s) => s,
+        None => return NATIVIS_FRAME_STATUS_NOT_READY,
+    };
+
     if let Ok(mut pin) = runtime.pinned_shm.lock() {
-        *pin = shm;
+        *pin = Some(Arc::clone(&shm));
     }
     runtime.in_frame.store(true, Ordering::Release);
-    true
-}
 
-#[no_mangle]
-pub extern "C" fn nativis_get_pixels(ctx: *mut c_void) -> *mut u8 {
-    if ctx.is_null() {
-        return ptr::null_mut();
-    }
-    let runtime = unsafe { &*(ctx as *const NativisConsumer) };
+    let deadline = Instant::now() + MAX_SEQLOCK_RETRY;
+    let mut spins = 0u32;
+    let mut reopens = 0u32;
 
-    if let Some(shm) = runtime.active_shm() {
-        if let Ok(handle) = shm.acquire() {
-            let ptr = handle.ptr;
-            if handle.size >= std::mem::size_of::<NativisFrameHeader>() {
-                let header = unsafe { &*(ptr as *const NativisFrameHeader) };
-                if header.magic == nativis_protocol::NATIVIS_MAGIC
-                    && header.version == nativis_protocol::NATIVIS_VERSION
-                {
-                    // Seqlock verification
-                    for _ in 0..5 {
-                        let seq1 = unsafe { std::ptr::read_volatile(&header.sequence) };
-                        if seq1 & 1 != 0 {
-                            core::hint::spin_loop();
-                            continue;
-                        }
-                        std::sync::atomic::fence(std::sync::atomic::Ordering::Acquire);
-
-                        if header.shm_size > handle.size as u64 {
-                            break;
-                        }
-
-                        let mut candidate_ptr = ptr::null_mut();
-                        let mut is_nv12 = false;
-                        let mut nv12_y_range: Option<(usize, usize)> = None;
-                        let mut nv12_uv_range: Option<(usize, usize)> = None;
-                        let mut nv12_y_stride = 0;
-                        let mut nv12_uv_stride = 0;
-                        let mut frame_w = 0;
-                        let mut frame_h = 0;
-
-                        let offset = header.attachment_offset as usize;
-                        let count = header.attachment_count as usize;
-                        let att_bytes = count.checked_mul(std::mem::size_of::<NativisAttachment>());
-                        let att_end = att_bytes.and_then(|b| offset.checked_add(b));
-
-                        if offset >= std::mem::size_of::<NativisFrameHeader>()
-                            && att_end.is_some_and(|e| e <= handle.size)
-                        {
-                            let attachments_ptr =
-                                unsafe { ptr.add(offset) as *const NativisAttachment };
-                            let attachments =
-                                unsafe { std::slice::from_raw_parts(attachments_ptr, count) };
-                            for att in attachments {
-                                if att.usage == NATIVIS_ATTACHMENT_USAGE_COLOR {
-                                    if att.format == nativis_protocol::NATIVIS_FORMAT_NV12 {
-                                        is_nv12 = true;
-                                        if att.surface_index == 0 {
-                                            nv12_y_range = attachment_plane_range(att, handle.size);
-                                            nv12_y_stride = att.stride as usize;
-                                            frame_w = att.width as usize;
-                                            frame_h = att.height as usize;
-                                        } else if att.surface_index == 1 {
-                                            nv12_uv_range =
-                                                attachment_plane_range(att, handle.size);
-                                            nv12_uv_stride = att.stride as usize;
-                                        }
-                                    } else if let Some((start, _)) =
-                                        attachment_plane_range(att, handle.size)
-                                    {
-                                        candidate_ptr = unsafe { ptr.add(start) };
-                                        break;
-                                    }
-                                }
-                            }
-                        }
-
-                        std::sync::atomic::fence(std::sync::atomic::Ordering::Acquire);
-                        let seq2 = unsafe { std::ptr::read_volatile(&header.sequence) };
-                        if seq1 == seq2 {
-                            if !candidate_ptr.is_null() {
-                                runtime
-                                    .last_frame_id
-                                    .store(header.frame_id, Ordering::Relaxed);
-                                return candidate_ptr;
-                            } else if is_nv12 && frame_w > 0 && frame_h > 0 {
-                                if let (Some((y_start, y_len)), Some((uv_start, uv_len))) =
-                                    (nv12_y_range, nv12_uv_range)
-                                {
-                                    let expected_size = frame_w * frame_h * 4;
-                                    let y_plane = unsafe {
-                                        std::slice::from_raw_parts(ptr.add(y_start), y_len)
-                                    };
-                                    let uv_plane = unsafe {
-                                        std::slice::from_raw_parts(ptr.add(uv_start), uv_len)
-                                    };
-                                    let ptr_out =
-                                        with_fallback_buffer(runtime, expected_size, |dst| {
-                                            convert_nv12_to_rgba(
-                                                frame_w,
-                                                frame_h,
-                                                y_plane,
-                                                nv12_y_stride,
-                                                uv_plane,
-                                                nv12_uv_stride,
-                                                dst,
-                                            );
-                                        });
-                                    runtime.width.store(frame_w, Ordering::Relaxed);
-                                    runtime.height.store(frame_h, Ordering::Relaxed);
-                                    runtime
-                                        .last_frame_id
-                                        .store(header.frame_id, Ordering::Relaxed);
-                                    return ptr_out;
-                                }
-                            }
-                        }
+    while let Ok(handle) = shm.acquire() {
+        let ptr = handle.ptr;
+        let header_size = std::mem::size_of::<NativisFrameHeader>();
+        if handle.size < header_size {
+            if reopens < 2 {
+                if let Some(next_shm) = runtime.reopen_shm() {
+                    shm = next_shm;
+                    if let Ok(mut pin) = runtime.pinned_shm.lock() {
+                        *pin = Some(Arc::clone(&shm));
                     }
+                    reopens += 1;
+                    continue;
                 }
             }
+            break;
         }
-    }
 
-    let w = runtime.width.load(Ordering::Relaxed).max(1);
-    let h = runtime.height.load(Ordering::Relaxed).max(1);
-    let expected_size = w * h * 4;
-    with_fallback_buffer(runtime, expected_size, |dst| {
-        for px in dst.as_chunks_mut::<4>().0 {
-            *px = [0, 0, 0, 255];
+        let header_ptr = ptr as *const NativisFrameHeader;
+        let magic = unsafe { std::ptr::read_volatile(&(*header_ptr).magic) };
+        if magic != nativis_protocol::NATIVIS_MAGIC {
+            // Cold start (magic == 0) or invalid region -> NotReady without burning retry budget.
+            break;
         }
-    })
-}
 
-#[no_mangle]
-pub extern "C" fn nativis_render(_ctx: *mut c_void) {}
+        let seq1 = unsafe { std::ptr::read_volatile(&(*header_ptr).sequence) };
+        if (seq1 & 1) != 0 {
+            if Instant::now() >= deadline {
+                break;
+            }
+            if spins < MAX_SEQLOCK_SPINS {
+                core::hint::spin_loop();
+                spins += 1;
+            } else {
+                std::thread::yield_now();
+            }
+            continue;
+        }
 
-#[no_mangle]
-pub extern "C" fn nativis_get_width(ctx: *mut c_void) -> c_int {
-    if ctx.is_null() {
-        return 0;
-    }
-    let runtime = unsafe { &*(ctx as *const NativisConsumer) };
+        std::sync::atomic::fence(Ordering::Acquire);
+        let hdr = unsafe { std::ptr::read_volatile(header_ptr) };
+        if hdr.magic != nativis_protocol::NATIVIS_MAGIC {
+            break;
+        }
+        if hdr.version != nativis_protocol::NATIVIS_VERSION {
+            if !runtime.version_warned.swap(true, Ordering::Relaxed) {
+                eprintln!(
+                    "[nativis] SHM protocol version mismatch: expected {}, got {}",
+                    nativis_protocol::NATIVIS_VERSION,
+                    hdr.version
+                );
+            }
+            break;
+        }
 
-    if let Some((_shm, _ptr, _size, atts)) = unsafe { read_color_attachments(runtime) } {
-        for att in atts {
-            if att.usage == NATIVIS_ATTACHMENT_USAGE_COLOR && att.surface_index == 0 {
-                return att.width as c_int;
+        if hdr.shm_size > handle.size as u64 {
+            if reopens < 2 {
+                if let Some(next_shm) = runtime.reopen_shm() {
+                    shm = next_shm;
+                    if let Ok(mut pin) = runtime.pinned_shm.lock() {
+                        *pin = Some(Arc::clone(&shm));
+                    }
+                    reopens += 1;
+                    continue;
+                }
+            }
+            break;
+        }
+
+        let offset = hdr.attachment_offset as usize;
+        let count = hdr.attachment_count as usize;
+        let Some(att_bytes) = count.checked_mul(std::mem::size_of::<NativisAttachment>()) else {
+            break;
+        };
+        let Some(att_end) = offset.checked_add(att_bytes) else {
+            break;
+        };
+        if offset < header_size || att_end > handle.size {
+            if Instant::now() >= deadline {
+                break;
+            }
+            std::thread::yield_now();
+            continue;
+        }
+
+        let mut color_atts = [NativisAttachment {
+            usage: 0,
+            format: 0,
+            width: 0,
+            height: 0,
+            stride: 0,
+            planes: 0,
+            surface_index: 0,
+            data_offset: 0,
+        }; MAX_ATTACHMENT_SLOTS];
+        let mut color_count = 0usize;
+
+        let att_ptr = unsafe { ptr.add(offset) as *const NativisAttachment };
+        let all = unsafe { std::slice::from_raw_parts(att_ptr, count) };
+        for att in all {
+            if att.usage == NATIVIS_ATTACHMENT_USAGE_COLOR && color_count < MAX_ATTACHMENT_SLOTS {
+                color_atts[color_count] = *att;
+                color_count += 1;
             }
         }
-    }
-    runtime.width.load(Ordering::Relaxed) as c_int
-}
 
-#[no_mangle]
-pub extern "C" fn nativis_get_height(ctx: *mut c_void) -> c_int {
-    if ctx.is_null() {
-        return 0;
-    }
-    let runtime = unsafe { &*(ctx as *const NativisConsumer) };
-
-    if let Some((_shm, _ptr, _size, atts)) = unsafe { read_color_attachments(runtime) } {
-        for att in atts {
-            if att.usage == NATIVIS_ATTACHMENT_USAGE_COLOR && att.surface_index == 0 {
-                return att.height as c_int;
+        std::sync::atomic::fence(Ordering::Acquire);
+        let seq2 = unsafe { std::ptr::read_volatile(&(*header_ptr).sequence) };
+        if seq1 != seq2 {
+            if Instant::now() >= deadline {
+                break;
             }
+            std::thread::yield_now();
+            continue;
+        }
+
+        // Single validated seqlock snapshot achieved.
+        let effective_size = usize::try_from(hdr.shm_size)
+            .map(|sz| handle.size.min(sz))
+            .unwrap_or(handle.size);
+
+        if color_count == 0 {
+            break;
+        }
+
+        let primary_fmt = color_atts[0].format;
+        if primary_fmt == nativis_protocol::NATIVIS_FORMAT_NV12 {
+            let att0 = color_atts[..color_count]
+                .iter()
+                .find(|a| a.surface_index == 0 && a.format == nativis_protocol::NATIVIS_FORMAT_NV12)
+                .copied();
+            let att1 = color_atts[..color_count]
+                .iter()
+                .find(|a| a.surface_index == 1 && a.format == nativis_protocol::NATIVIS_FORMAT_NV12)
+                .copied();
+
+            let (Some(y_att), Some(uv_att)) = (att0, att1) else {
+                break;
+            };
+            if y_att.width == 0
+                || y_att.height == 0
+                || uv_att.width != y_att.width.div_ceil(2)
+                || uv_att.height != y_att.height.div_ceil(2)
+                || (uv_att.stride % 2) != 0
+            {
+                break;
+            }
+
+            let Some((y_start, y_len)) = attachment_plane_range(&y_att, effective_size) else {
+                break;
+            };
+            let Some((uv_start, uv_len)) = attachment_plane_range(&uv_att, effective_size) else {
+                break;
+            };
+
+            if force_rgba != 0 {
+                let Some(rgba_row_bytes) = y_att.width.checked_mul(4) else {
+                    break;
+                };
+                let Some(rgba_len) = (rgba_row_bytes as usize).checked_mul(y_att.height as usize)
+                else {
+                    break;
+                };
+                let y_plane = unsafe { std::slice::from_raw_parts(ptr.add(y_start), y_len) };
+                let uv_plane = unsafe { std::slice::from_raw_parts(ptr.add(uv_start), uv_len) };
+                let ptr_out = with_fallback_buffer(runtime, rgba_len, |dst| {
+                    convert_nv12_to_rgba(
+                        y_att.width as usize,
+                        y_att.height as usize,
+                        y_plane,
+                        y_att.stride as usize,
+                        uv_plane,
+                        uv_att.stride as usize,
+                        dst,
+                    );
+                });
+                view.status = NATIVIS_FRAME_STATUS_READY;
+                view.format = nativis_protocol::NATIVIS_FORMAT_RGBA8888;
+                view.width = y_att.width;
+                view.height = y_att.height;
+                view.frame_id = hdr.frame_id;
+                view.epoch = hdr.epoch;
+                view.plane_count = 1;
+                view.planes[0] = NativisPlaneView {
+                    data: ptr_out as *const u8,
+                    len: rgba_len,
+                    stride: rgba_row_bytes,
+                    width: y_att.width,
+                    height: y_att.height,
+                    _pad: 0,
+                };
+            } else {
+                view.status = NATIVIS_FRAME_STATUS_READY;
+                view.format = nativis_protocol::NATIVIS_FORMAT_NV12;
+                view.width = y_att.width;
+                view.height = y_att.height;
+                view.frame_id = hdr.frame_id;
+                view.epoch = hdr.epoch;
+                view.plane_count = 2;
+                view.planes[0] = NativisPlaneView {
+                    data: unsafe { ptr.add(y_start) as *const u8 },
+                    len: y_len,
+                    stride: y_att.stride,
+                    width: y_att.width,
+                    height: y_att.height,
+                    _pad: 0,
+                };
+                view.planes[1] = NativisPlaneView {
+                    data: unsafe { ptr.add(uv_start) as *const u8 },
+                    len: uv_len,
+                    stride: uv_att.stride,
+                    width: uv_att.width,
+                    height: uv_att.height,
+                    _pad: 0,
+                };
+            }
+
+            runtime.last_frame_id.store(hdr.frame_id, Ordering::Relaxed);
+            return NATIVIS_FRAME_STATUS_READY;
+        } else if primary_fmt == nativis_protocol::NATIVIS_FORMAT_RGBA8888 {
+            let Some(rgba_att) = color_atts[..color_count]
+                .iter()
+                .find(|a| {
+                    a.surface_index == 0 && a.format == nativis_protocol::NATIVIS_FORMAT_RGBA8888
+                })
+                .copied()
+            else {
+                break;
+            };
+            if (rgba_att.stride % 4) != 0 {
+                break;
+            }
+            let Some((start, plane_len)) = attachment_plane_range(&rgba_att, effective_size) else {
+                break;
+            };
+
+            view.status = NATIVIS_FRAME_STATUS_READY;
+            view.format = nativis_protocol::NATIVIS_FORMAT_RGBA8888;
+            view.width = rgba_att.width;
+            view.height = rgba_att.height;
+            view.frame_id = hdr.frame_id;
+            view.epoch = hdr.epoch;
+            view.plane_count = 1;
+            view.planes[0] = NativisPlaneView {
+                data: unsafe { ptr.add(start) as *const u8 },
+                len: plane_len,
+                stride: rgba_att.stride,
+                width: rgba_att.width,
+                height: rgba_att.height,
+                _pad: 0,
+            };
+
+            runtime.last_frame_id.store(hdr.frame_id, Ordering::Relaxed);
+            return NATIVIS_FRAME_STATUS_READY;
+        } else {
+            runtime.clear_frame_pins();
+            view.status = NATIVIS_FRAME_STATUS_UNSUPPORTED_FORMAT;
+            view.format = primary_fmt;
+            return NATIVIS_FRAME_STATUS_UNSUPPORTED_FORMAT;
         }
     }
-    runtime.height.load(Ordering::Relaxed) as c_int
+
+    runtime.clear_frame_pins();
+    NATIVIS_FRAME_STATUS_NOT_READY
 }
 
 #[no_mangle]
@@ -603,36 +837,7 @@ pub extern "C" fn nativis_end_frame(ctx: *mut c_void) {
         return;
     }
     let runtime = unsafe { &*(ctx as *const NativisConsumer) };
-    runtime.in_frame.store(false, Ordering::Release);
-    if let Ok(mut pin) = runtime.pinned_shm.lock() {
-        *pin = None;
-    }
-    if let Ok(mut pin) = runtime.pinned_fallback.lock() {
-        *pin = None;
-    }
-}
-
-#[no_mangle]
-pub extern "C" fn nativis_get_frame_id(ctx: *mut c_void) -> u64 {
-    if ctx.is_null() {
-        return 0;
-    }
-    let runtime = unsafe { &*(ctx as *const NativisConsumer) };
-
-    if let Some(shm) = runtime.active_shm() {
-        if let Ok(handle) = shm.acquire() {
-            if handle.size >= std::mem::size_of::<NativisFrameHeader>() {
-                let header = unsafe { &*(handle.ptr as *const NativisFrameHeader) };
-                if header.magic == nativis_protocol::NATIVIS_MAGIC
-                    && header.version == nativis_protocol::NATIVIS_VERSION
-                {
-                    return header.frame_id;
-                }
-            }
-        }
-    }
-
-    runtime.last_frame_id.load(Ordering::Relaxed)
+    runtime.clear_frame_pins();
 }
 
 /// Item 5: Blocks calling thread using Linux FUTEX_WAIT on the lower 32 bits of frame_id (offset 8).
@@ -778,142 +983,18 @@ pub extern "C" fn nativis_get_epoch(ctx: *mut c_void) -> u64 {
         return 0;
     }
     let runtime = unsafe { &*(ctx as *const NativisConsumer) };
-    if let Some(shm) = runtime.active_shm() {
+    if let Some(shm) = runtime.get_shm() {
         if let Ok(handle) = shm.acquire() {
             if handle.size >= std::mem::size_of::<NativisFrameHeader>() {
-                let header = unsafe { &*(handle.ptr as *const NativisFrameHeader) };
-                if header.magic == nativis_protocol::NATIVIS_MAGIC
-                    && header.version == nativis_protocol::NATIVIS_VERSION
-                {
-                    return header.epoch;
-                }
-            }
-        }
-    }
-    0
-}
-
-// ── Generic plane-based FFI ─────────────────────────────────────────
-
-unsafe fn read_color_attachments(
-    runtime: &NativisConsumer,
-) -> Option<(Arc<ShmSurface>, *mut u8, usize, Vec<NativisAttachment>)> {
-    let shm = runtime.active_shm()?;
-    let handle = shm.acquire().ok()?;
-    let ptr = handle.ptr;
-    if handle.size < std::mem::size_of::<NativisFrameHeader>() {
-        return None;
-    }
-    let header = &*(ptr as *const NativisFrameHeader);
-    if header.magic != nativis_protocol::NATIVIS_MAGIC
-        || header.version != nativis_protocol::NATIVIS_VERSION
-    {
-        return None;
-    }
-
-    for _ in 0..5 {
-        let seq1 = std::ptr::read_volatile(&header.sequence);
-        if seq1 & 1 != 0 {
-            core::hint::spin_loop();
-            continue;
-        }
-        std::sync::atomic::fence(std::sync::atomic::Ordering::Acquire);
-
-        if header.shm_size > handle.size as u64 {
-            return None;
-        }
-
-        let offset = header.attachment_offset as usize;
-        let count = header.attachment_count as usize;
-        let att_bytes = count.checked_mul(std::mem::size_of::<NativisAttachment>())?;
-        let att_end = offset.checked_add(att_bytes)?;
-        if offset < std::mem::size_of::<NativisFrameHeader>() || att_end > handle.size {
-            return None;
-        }
-        let att_ptr = ptr.add(offset) as *const NativisAttachment;
-        let all = std::slice::from_raw_parts(att_ptr, count);
-        let color_atts: Vec<NativisAttachment> = all
-            .iter()
-            .filter(|a| a.usage == NATIVIS_ATTACHMENT_USAGE_COLOR)
-            .copied()
-            .collect();
-
-        std::sync::atomic::fence(std::sync::atomic::Ordering::Acquire);
-        let seq2 = std::ptr::read_volatile(&header.sequence);
-        if seq1 == seq2 {
-            return Some((shm, ptr, handle.size, color_atts));
-        }
-    }
-    None
-}
-
-#[no_mangle]
-pub extern "C" fn nativis_get_format(ctx: *mut c_void) -> u32 {
-    if ctx.is_null() {
-        return 0;
-    }
-    let runtime = unsafe { &*(ctx as *const NativisConsumer) };
-
-    unsafe {
-        if let Some((_shm, _ptr, _size, atts)) = read_color_attachments(runtime) {
-            if let Some(first) = atts.first() {
-                return first.format;
-            }
-        }
-    }
-    0
-}
-
-#[no_mangle]
-pub extern "C" fn nativis_get_plane_count(ctx: *mut c_void) -> u32 {
-    if ctx.is_null() {
-        return 0;
-    }
-    let runtime = unsafe { &*(ctx as *const NativisConsumer) };
-
-    unsafe {
-        if let Some((_shm, _ptr, _size, atts)) = read_color_attachments(runtime) {
-            return atts.len() as u32;
-        }
-    }
-    0
-}
-
-#[no_mangle]
-pub extern "C" fn nativis_get_plane(
-    ctx: *mut c_void,
-    index: u32,
-    out_stride: *mut u32,
-    out_width: *mut u32,
-    out_height: *mut u32,
-) -> *mut u8 {
-    if ctx.is_null() {
-        return ptr::null_mut();
-    }
-    let runtime = unsafe { &*(ctx as *const NativisConsumer) };
-
-    unsafe {
-        if let Some((_shm, base_ptr, shm_size, atts)) = read_color_attachments(runtime) {
-            for att in &atts {
-                if att.surface_index == index {
-                    if let Some((start, _)) = attachment_plane_range(att, shm_size) {
-                        if !out_stride.is_null() {
-                            *out_stride = att.stride;
-                        }
-                        if !out_width.is_null() {
-                            *out_width = att.width;
-                        }
-                        if !out_height.is_null() {
-                            *out_height = att.height;
-                        }
-                        return base_ptr.add(start);
+                if let Some(hdr) = unsafe { read_header_snapshot(handle.ptr) } {
+                    if hdr.version == nativis_protocol::NATIVIS_VERSION {
+                        return hdr.epoch;
                     }
-                    return ptr::null_mut();
                 }
             }
         }
     }
-    ptr::null_mut()
+    0
 }
 
 #[cfg(test)]
@@ -921,17 +1002,151 @@ mod tests {
     use super::*;
     use nativis_transport_shm::ShmSurface;
 
+    fn consumer_pinned_mapping(ctx: *mut c_void) -> Option<(*const u8, usize)> {
+        let runtime = unsafe { &*(ctx as *const NativisConsumer) };
+        let pin = runtime.pinned_shm.lock().ok()?;
+        let surf = pin.as_ref()?;
+        let h = surf.acquire().ok()?;
+        Some((h.ptr as *const u8, h.size))
+    }
+
+    fn assert_view_invariants(ctx: *mut c_void, view: &NativisFrameView) {
+        let mapped_ptr = consumer_pinned_mapping(ctx);
+        let runtime = unsafe { &*(ctx as *const NativisConsumer) };
+        let fallback_ptr_len = runtime
+            .fallback_buffer
+            .lock()
+            .ok()
+            .map(|fb| (fb.as_ptr(), fb.len()));
+
+        assert_eq!(view.status, NATIVIS_FRAME_STATUS_READY);
+        assert_eq!(
+            view.struct_size,
+            std::mem::size_of::<NativisFrameView>() as u32
+        );
+        assert_eq!(view.abi_version, NATIVIS_FRAME_VIEW_ABI_VERSION);
+        assert!(view.width > 0 && view.height > 0);
+        assert!(view.plane_count >= 1 && (view.plane_count as usize) <= NATIVIS_MAX_PLANES);
+
+        for i in 0..view.plane_count as usize {
+            let p = &view.planes[i];
+            assert!(!p.data.is_null(), "plane {} data must be non-null", i);
+            assert!(p.width > 0 && p.height > 0);
+            let min_row = match view.format {
+                nativis_protocol::NATIVIS_FORMAT_RGBA8888 => (p.width as usize) * 4,
+                nativis_protocol::NATIVIS_FORMAT_NV12 => {
+                    if i == 0 {
+                        p.width as usize
+                    } else {
+                        (p.width as usize) * 2
+                    }
+                }
+                _ => panic!("unexpected format {}", view.format),
+            };
+            assert!(
+                (p.stride as usize) >= min_row,
+                "plane {} stride {} < min_row {}",
+                i,
+                p.stride,
+                min_row
+            );
+            let required = (p.stride as usize) * (p.height as usize);
+            assert!(
+                p.len >= required,
+                "plane {} len {} < required {} ({}x{})",
+                i,
+                p.len,
+                required,
+                p.stride,
+                p.height
+            );
+
+            let start = p.data as usize;
+            let end = start.checked_add(p.len).expect("pointer overflow");
+            if let Some((base, cap)) = fallback_ptr_len {
+                if cap > 0 && start == base as usize {
+                    assert!(
+                        p.len <= cap,
+                        "fallback plane len {} exceeds fallback buffer {}",
+                        p.len,
+                        cap
+                    );
+                    continue;
+                }
+            }
+            let (m_ptr, m_len) = mapped_ptr.expect("pinned SHM mapping must exist on READY");
+            let m_start = m_ptr as usize;
+            let m_end = m_start + m_len;
+            assert!(
+                start >= m_start && end <= m_end,
+                "plane {} [{:#x}..{:#x}) outside consumer mapping [{:#x}..{:#x})",
+                i,
+                start,
+                end,
+                m_start,
+                m_end
+            );
+        }
+    }
+
+    #[test]
+    fn test_frame_view_abi_layout() {
+        assert_eq!(std::mem::size_of::<NativisPlaneView>(), 32);
+        assert_eq!(std::mem::size_of::<NativisFrameView>(), 176);
+        assert_eq!(std::mem::offset_of!(NativisFrameView, status), 8);
+        assert_eq!(std::mem::offset_of!(NativisFrameView, frame_id), 24);
+        assert_eq!(std::mem::offset_of!(NativisFrameView, planes), 48);
+    }
+
+    #[test]
+    fn test_acquire_frame_validates_args() {
+        assert_eq!(
+            nativis_acquire_frame(ptr::null_mut(), 0, ptr::null_mut()),
+            NATIVIS_FRAME_STATUS_INVALID_ARGS
+        );
+
+        let mut view = NativisFrameView::empty();
+        assert_eq!(
+            nativis_acquire_frame(ptr::null_mut(), 0, &mut view),
+            NATIVIS_FRAME_STATUS_INVALID_ARGS
+        );
+        assert_eq!(view.status, NATIVIS_FRAME_STATUS_INVALID_ARGS);
+
+        let shm_name = format!("/nativis_test_args_v2_{}", std::process::id());
+        let shm_c_str = std::ffi::CString::new(shm_name).unwrap();
+        let ctx = nativis_create_with_shm(shm_c_str.as_ptr());
+
+        let mut bad_size = NativisFrameView::empty();
+        bad_size.struct_size = 16;
+        assert_eq!(
+            nativis_acquire_frame(ctx, 0, &mut bad_size),
+            NATIVIS_FRAME_STATUS_INVALID_ARGS
+        );
+        assert_eq!(bad_size.status, NATIVIS_FRAME_STATUS_INVALID_ARGS);
+
+        let mut bad_ver = NativisFrameView::empty();
+        bad_ver.abi_version = 999;
+        assert_eq!(
+            nativis_acquire_frame(ctx, 0, &mut bad_ver),
+            NATIVIS_FRAME_STATUS_INVALID_ARGS
+        );
+        assert_eq!(bad_ver.status, NATIVIS_FRAME_STATUS_INVALID_ARGS);
+
+        nativis_destroy(ctx);
+    }
+
     #[test]
     fn test_seqlock_prevents_torn_frame_read() {
-        let shm_name = "/nativis_shm_test_seq_v2";
+        let shm_name = format!("/nativis_shm_test_seq_v2_{}", std::process::id());
         let size = 65536;
-        let surface = ShmSurface::new(shm_name, size, true).expect("create test SHM");
+        let surface = ShmSurface::new(&shm_name, size, true).expect("create test SHM");
         let handle = surface.acquire().expect("acquire handle");
 
         let header_size = std::mem::size_of::<NativisFrameHeader>();
         let att_size = std::mem::size_of::<NativisAttachment>();
         let data_offset = (header_size + att_size) as u32;
 
+        // Odd sequence (19 = write in progress)
         let header = NativisFrameHeader {
             magic: nativis_protocol::NATIVIS_MAGIC,
             version: nativis_protocol::NATIVIS_VERSION,
@@ -971,42 +1186,38 @@ mod tests {
         let ctx = nativis_create_with_shm(shm_c_str.as_ptr());
         assert!(!ctx.is_null());
 
-        let pixels = nativis_get_pixels(ctx);
-        let runtime = unsafe { &*(ctx as *const NativisConsumer) };
-
-        assert_ne!(pixels, unsafe { handle.ptr.add(data_offset as usize) });
-        {
-            let fallback = runtime.fallback_buffer.lock().unwrap();
-            assert_eq!(pixels, fallback.as_ptr() as *mut u8);
-        }
+        let mut view = NativisFrameView::empty();
+        let status = nativis_acquire_frame(ctx, 0, &mut view);
+        assert_eq!(status, NATIVIS_FRAME_STATUS_NOT_READY);
+        assert!(view.planes[0].data.is_null());
+        nativis_end_frame(ctx);
 
         unsafe {
             let data_slice =
-                std::slice::from_raw_parts_mut(handle.ptr.add(data_offset as usize), 64);
+                std::slice::from_raw_parts_mut(handle.ptr.add(data_offset as usize), 16 * 64);
             data_slice.fill(0x42);
-        }
-
-        let header_ptr = handle.ptr as *mut NativisFrameHeader;
-        unsafe {
+            let header_ptr = handle.ptr as *mut NativisFrameHeader;
             (*header_ptr).sequence = 20;
         }
 
-        let pixels_valid = nativis_get_pixels(ctx);
-        {
-            let fallback = runtime.fallback_buffer.lock().unwrap();
-            assert_ne!(pixels_valid, fallback.as_ptr() as *mut u8);
-        }
-        let read_slice = unsafe { std::slice::from_raw_parts(pixels_valid, 64) };
+        let status = nativis_acquire_frame(ctx, 0, &mut view);
+        assert_eq!(status, NATIVIS_FRAME_STATUS_READY);
+        assert_view_invariants(ctx, &view);
+        assert_eq!(view.width, 16);
+        assert_eq!(view.height, 16);
+        assert_eq!(view.frame_id, 10);
+        let read_slice = unsafe { std::slice::from_raw_parts(view.planes[0].data, 64) };
         assert_eq!(read_slice, &[0x42; 64]);
+        nativis_end_frame(ctx);
 
         nativis_destroy(ctx);
     }
 
     #[test]
     fn test_e1_mutex_held_across_futex_wait_blocks_readers() {
-        let shm_name = "/nativis_shm_test_e1_v2";
+        let shm_name = format!("/nativis_shm_test_e1_v2_{}", std::process::id());
         let size = 65536;
-        let surface = ShmSurface::new(shm_name, size, true).expect("create test SHM");
+        let surface = ShmSurface::new(&shm_name, size, true).expect("create test SHM");
         let handle = surface.acquire().expect("acquire handle");
 
         let header = NativisFrameHeader {
@@ -1018,7 +1229,7 @@ mod tests {
             attachment_count: 0,
             attachment_offset: 0,
             shm_size: size as u64,
-            epoch: 1,
+            epoch: 7,
         };
         unsafe {
             std::ptr::copy_nonoverlapping(
@@ -1032,7 +1243,7 @@ mod tests {
         let ctx = nativis_create_with_shm(shm_c_str.as_ptr());
         assert!(!ctx.is_null());
 
-        assert_eq!(nativis_get_frame_id(ctx), 100);
+        assert_eq!(nativis_get_epoch(ctx), 7);
 
         let ctx_usize = ctx as usize;
         let handle_a = std::thread::spawn(move || {
@@ -1043,14 +1254,10 @@ mod tests {
         std::thread::sleep(std::time::Duration::from_millis(30));
 
         let start = std::time::Instant::now();
-        let frame_id = nativis_get_frame_id(ctx);
+        let epoch = nativis_get_epoch(ctx);
         let elapsed = start.elapsed();
 
-        println!(
-            "[E1 RESULT AFTER FIX V2] Reader nativis_get_frame_id took: {:?} (frame_id={})",
-            elapsed, frame_id
-        );
-
+        assert_eq!(epoch, 7);
         assert!(
             elapsed < std::time::Duration::from_millis(5),
             "Reader was blocked for {:?}! Mutex is still held across futex wait!",
@@ -1063,10 +1270,10 @@ mod tests {
     }
 
     #[test]
-    fn test_nv12_to_rgba_conversion_in_get_pixels() {
-        let shm_name = "/nativis_shm_test_nv12_conv_v2";
+    fn test_nv12_to_rgba_conversion_in_acquire_frame() {
+        let shm_name = format!("/nativis_shm_test_nv12_conv_v2_{}", std::process::id());
         let size = 65536;
-        let surface = ShmSurface::new(shm_name, size, true).expect("create test SHM");
+        let surface = ShmSurface::new(&shm_name, size, true).expect("create test SHM");
         let handle = surface.acquire().expect("acquire handle");
 
         let header_size = std::mem::size_of::<NativisFrameHeader>();
@@ -1137,11 +1344,19 @@ mod tests {
         let ctx = nativis_create_with_shm(shm_c_str.as_ptr());
         assert!(!ctx.is_null());
 
-        let pixels = nativis_get_pixels(ctx);
-        assert!(!pixels.is_null());
+        let mut view = NativisFrameView::empty();
+        assert_eq!(
+            nativis_acquire_frame(ctx, 1, &mut view),
+            NATIVIS_FRAME_STATUS_READY
+        );
+        assert_eq!(view.format, nativis_protocol::NATIVIS_FORMAT_RGBA8888);
+        assert_eq!(view.plane_count, 1);
+        assert_eq!(view.planes[0].len, (w * h * 4) as usize);
+
+        assert_view_invariants(ctx, &view);
 
         let rgba_len = (w * h * 4) as usize;
-        let rgba_slice = unsafe { std::slice::from_raw_parts(pixels, rgba_len) };
+        let rgba_slice = unsafe { std::slice::from_raw_parts(view.planes[0].data, rgba_len) };
 
         for i in 0..(w * h) as usize {
             let px = &rgba_slice[i * 4..(i + 1) * 4];
@@ -1150,6 +1365,7 @@ mod tests {
             assert_eq!(px[2], 130, "B mismatch");
             assert_eq!(px[3], 255, "Alpha mismatch");
         }
+        nativis_end_frame(ctx);
 
         nativis_destroy(ctx);
     }
@@ -1173,7 +1389,6 @@ mod tests {
             shm_size: size as u64,
             epoch: 1,
         };
-        // Attachment claims data_offset well outside 4096-byte mapping
         let att_oob = NativisAttachment {
             usage: nativis_protocol::NATIVIS_ATTACHMENT_USAGE_COLOR,
             format: nativis_protocol::NATIVIS_FORMAT_NV12,
@@ -1201,24 +1416,67 @@ mod tests {
         let ctx = nativis_create_with_shm(shm_c_str.as_ptr());
         assert!(!ctx.is_null());
 
-        let mut stride = 0u32;
-        let mut w = 0u32;
-        let mut h = 0u32;
-        let plane = nativis_get_plane(ctx, 0, &mut stride, &mut w, &mut h);
-        assert!(
-            plane.is_null(),
-            "nativis_get_plane must reject out-of-bounds attachment instead of returning pointer outside mapping"
-        );
-
-        let runtime = unsafe { &*(ctx as *const NativisConsumer) };
-        let px = nativis_get_pixels(ctx);
-        let fb = runtime.fallback_buffer.lock().unwrap();
+        let mut view = NativisFrameView::empty();
         assert_eq!(
-            px,
-            fb.as_ptr() as *mut u8,
-            "nativis_get_pixels must return fallback buffer instead of OOB SHM pointer"
+            nativis_acquire_frame(ctx, 0, &mut view),
+            NATIVIS_FRAME_STATUS_NOT_READY
         );
+        assert!(view.planes[0].data.is_null());
+        nativis_end_frame(ctx);
 
+        nativis_destroy(ctx);
+    }
+
+    #[test]
+    fn test_unsupported_format_reported() {
+        let shm_name = format!("/nativis_test_unsup_v2_{}", std::process::id());
+        let size = 4096;
+        let surface = ShmSurface::new(&shm_name, size, true).expect("create test SHM");
+        let handle = surface.acquire().expect("acquire handle");
+
+        let header_size = std::mem::size_of::<NativisFrameHeader>();
+        let att_size = std::mem::size_of::<NativisAttachment>();
+        let header = NativisFrameHeader {
+            magic: nativis_protocol::NATIVIS_MAGIC,
+            version: nativis_protocol::NATIVIS_VERSION,
+            frame_id: 1,
+            timestamp: 0,
+            sequence: 2,
+            attachment_count: 1,
+            attachment_offset: header_size as u32,
+            shm_size: size as u64,
+            epoch: 1,
+        };
+        let att = NativisAttachment {
+            usage: NATIVIS_ATTACHMENT_USAGE_COLOR,
+            format: nativis_protocol::NATIVIS_FORMAT_P010,
+            width: 8,
+            height: 8,
+            stride: 16,
+            planes: 2,
+            surface_index: 0,
+            data_offset: (header_size + att_size) as u32,
+        };
+
+        unsafe {
+            std::ptr::copy_nonoverlapping(
+                &header as *const _ as *const u8,
+                handle.ptr,
+                header_size,
+            );
+            std::ptr::write(handle.ptr.add(header_size) as *mut NativisAttachment, att);
+        }
+
+        let shm_c_str = std::ffi::CString::new(shm_name).unwrap();
+        let ctx = nativis_create_with_shm(shm_c_str.as_ptr());
+
+        let mut view = NativisFrameView::empty();
+        assert_eq!(
+            nativis_acquire_frame(ctx, 0, &mut view),
+            NATIVIS_FRAME_STATUS_UNSUPPORTED_FORMAT
+        );
+        assert_eq!(view.format, nativis_protocol::NATIVIS_FORMAT_P010);
+        nativis_end_frame(ctx);
         nativis_destroy(ctx);
     }
 
@@ -1251,8 +1509,14 @@ mod tests {
         let shm_c_str = std::ffi::CString::new(shm_name.clone()).unwrap();
         let ctx = nativis_create_with_shm(shm_c_str.as_ptr());
         assert!(!ctx.is_null());
-        assert!(nativis_begin_frame(ctx, 8, 8));
-        assert_eq!(nativis_get_width(ctx), 8);
+
+        let mut view = NativisFrameView::empty();
+        assert_eq!(
+            nativis_acquire_frame(ctx, 0, &mut view),
+            NATIVIS_FRAME_STATUS_READY
+        );
+        assert_eq!(view.width, 8);
+        assert_eq!(view.height, 8);
         nativis_end_frame(ctx);
 
         // Resize larger (128x128 RGBA = 65536 bytes > 4096)
@@ -1272,27 +1536,21 @@ mod tests {
             .expect("submit large");
         resources.free(h2);
 
-        // Consumer must reconnect quickly and remap >= 128x128x4 before returning pixels
         let start = std::time::Instant::now();
-        assert!(nativis_begin_frame(ctx, 128, 128));
-        {
-            let runtime = unsafe { &*(ctx as *const NativisConsumer) };
-            let guard = runtime.shm.lock().unwrap();
-            let mapped_size = guard.as_ref().map(|s| s.surface.size()).unwrap_or(0);
-            assert!(
-                mapped_size >= 128 * 128 * 4,
-                "Consumer must detect resize and remap SHM (mapped_size={})",
-                mapped_size
-            );
-        }
         assert_eq!(
-            nativis_get_width(ctx),
-            128,
-            "Consumer must detect resize and reopen larger SHM"
+            nativis_acquire_frame(ctx, 0, &mut view),
+            NATIVIS_FRAME_STATUS_READY
         );
-        let px = nativis_get_pixels(ctx);
-        assert!(!px.is_null());
-        let slice = unsafe { std::slice::from_raw_parts(px, 128 * 128 * 4) };
+        assert_eq!(view.width, 128);
+        assert_eq!(view.height, 128);
+        let runtime = unsafe { &*(ctx as *const NativisConsumer) };
+        let mapped_size = {
+            let guard = runtime.shm.lock().unwrap();
+            guard.as_ref().map(|s| s.surface.size()).unwrap_or(0)
+        };
+        assert!(mapped_size >= 128 * 128 * 4);
+        assert_eq!(view.planes[0].len, 128 * 128 * 4);
+        let slice = unsafe { std::slice::from_raw_parts(view.planes[0].data, 128 * 128 * 4) };
         assert_eq!(slice[0], 0x33);
         assert_eq!(slice[128 * 128 * 4 - 1], 0x33);
         nativis_end_frame(ctx);
@@ -1317,18 +1575,24 @@ mod tests {
             .expect("submit restart");
         resources.free(h3);
 
-        // Wait past fstat throttle (250ms) and check reconnect
-        std::thread::sleep(std::time::Duration::from_millis(270));
-        assert!(nativis_begin_frame(ctx, 16, 16));
-        assert_eq!(
-            nativis_get_width(ctx),
-            16,
-            "Consumer must detect unlinked SHM after daemon restart and reconnect"
-        );
-        let px2 = nativis_get_pixels(ctx);
-        let slice2 = unsafe { std::slice::from_raw_parts(px2, 16 * 16 * 4) };
-        assert_eq!(slice2[0], 0x77);
-        nativis_end_frame(ctx);
+        // Epoch changed + old SHM unlinked -> consumer recovers well within 300ms (and even <50ms)
+        let restart_t0 = std::time::Instant::now();
+        let mut recovered = false;
+        while restart_t0.elapsed() < std::time::Duration::from_millis(300) {
+            if nativis_acquire_frame(ctx, 0, &mut view) == NATIVIS_FRAME_STATUS_READY
+                && view.width == 16
+            {
+                let slice2 =
+                    unsafe { std::slice::from_raw_parts(view.planes[0].data, 16 * 16 * 4) };
+                assert_eq!(slice2[0], 0x77);
+                recovered = true;
+                nativis_end_frame(ctx);
+                break;
+            }
+            nativis_end_frame(ctx);
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        assert!(recovered, "Consumer did not recover after daemon restart");
 
         nativis_destroy(ctx);
     }
@@ -1364,6 +1628,7 @@ mod tests {
         let runtime = unsafe { &*(ctx as *const NativisConsumer) };
         let baseline_fstats = runtime.fstat_calls();
 
+        let mut view = NativisFrameView::empty();
         for i in 0..200u64 {
             let h = resources.register(Box::new(CpuBuffer {
                 width: 16,
@@ -1380,22 +1645,18 @@ mod tests {
             .expect("submit");
             resources.free(h);
 
-            assert!(nativis_begin_frame(ctx, 16, 16));
-            let _ = nativis_get_frame_id(ctx);
-            let _ = nativis_get_format(ctx);
-            let _ = nativis_get_plane_count(ctx);
-            let mut s = 0;
-            let mut w = 0;
-            let mut h_out = 0;
-            let plane = nativis_get_plane(ctx, 0, &mut s, &mut w, &mut h_out);
-            assert!(!plane.is_null());
+            assert_eq!(
+                nativis_acquire_frame(ctx, 0, &mut view),
+                NATIVIS_FRAME_STATUS_READY
+            );
+            assert!(!view.planes[0].data.is_null());
             nativis_end_frame(ctx);
         }
 
         let delta = runtime.fstat_calls() - baseline_fstats;
         assert!(
             delta <= 2,
-            "200 same-size frames (1200 FFI calls) triggered {} fstat syscalls, expected <= 2",
+            "200 same-size frames triggered {} fstat syscalls, expected <= 2",
             delta
         );
 
@@ -1432,12 +1693,12 @@ mod tests {
         assert!(!ctx.is_null());
         let runtime = unsafe { &*(ctx as *const NativisConsumer) };
 
-        assert!(nativis_begin_frame(ctx, 8, 8));
-        let mut s = 0;
-        let mut w = 0;
-        let mut h = 0;
-        let ptr1 = nativis_get_plane(ctx, 0, &mut s, &mut w, &mut h);
-        assert!(!ptr1.is_null());
+        let mut view = NativisFrameView::empty();
+        assert_eq!(
+            nativis_acquire_frame(ctx, 0, &mut view),
+            NATIVIS_FRAME_STATUS_READY
+        );
+        assert!(!view.planes[0].data.is_null());
 
         let old_surface = {
             let pin = runtime.pinned_shm.lock().unwrap();
@@ -1445,7 +1706,7 @@ mod tests {
         };
         let old_size = old_surface.size();
 
-        // Producer resizes while render thread holds ptr1 (before end_frame)
+        // Producer resizes while render thread holds view pointers (before end_frame)
         let h2 = resources.register(Box::new(CpuBuffer {
             width: 128,
             height: 128,
@@ -1465,7 +1726,6 @@ mod tests {
         let refreshed = runtime.get_shm().expect("refreshed surface");
         assert!(refreshed.size() > old_size);
 
-        // Old mapping MUST still be alive (strong_count >= 2: old_surface + pinned_shm) until end_frame!
         assert!(
             Arc::strong_count(&old_surface) >= 2,
             "Old ShmSurface must remain pinned until nativis_end_frame"
@@ -1479,32 +1739,29 @@ mod tests {
         );
         drop(old_surface);
 
-        // Next frame uses resized surface
-        assert!(nativis_begin_frame(ctx, 128, 128));
-        assert_eq!(nativis_get_width(ctx), 128);
+        assert_eq!(
+            nativis_acquire_frame(ctx, 0, &mut view),
+            NATIVIS_FRAME_STATUS_READY
+        );
+        assert_eq!(view.width, 128);
         nativis_end_frame(ctx);
 
         nativis_destroy(ctx);
     }
 
     #[test]
-    fn test_opaque_fallback_and_resume_wait() {
+    fn test_not_ready_when_no_shm_and_resume_wait() {
         let shm_name = format!("/nativis_test_opaque_v2_{}", std::process::id());
         let shm_c_str = std::ffi::CString::new(shm_name).unwrap();
         let ctx = nativis_create_with_shm(shm_c_str.as_ptr());
         assert!(!ctx.is_null());
 
-        assert!(nativis_begin_frame(ctx, 4, 4));
-        let px = nativis_get_pixels(ctx);
-        assert!(!px.is_null());
-        let slice = unsafe { std::slice::from_raw_parts(px, 4 * 4 * 4) };
-        for chunk in slice.as_chunks::<4>().0 {
-            assert_eq!(
-                chunk,
-                &[0, 0, 0, 255],
-                "fallback pixel must be opaque black"
-            );
-        }
+        let mut view = NativisFrameView::empty();
+        assert_eq!(
+            nativis_acquire_frame(ctx, 0, &mut view),
+            NATIVIS_FRAME_STATUS_NOT_READY
+        );
+        assert!(view.planes[0].data.is_null());
         nativis_end_frame(ctx);
 
         nativis_wake(ctx);
@@ -1524,5 +1781,374 @@ mod tests {
         );
 
         nativis_destroy(ctx);
+    }
+
+    struct ProducerGuard {
+        stop: Arc<AtomicBool>,
+        handle: Option<std::thread::JoinHandle<()>>,
+    }
+
+    impl Drop for ProducerGuard {
+        fn drop(&mut self) {
+            self.stop.store(true, Ordering::Relaxed);
+            if let Some(h) = self.handle.take() {
+                let _ = h.join();
+            }
+        }
+    }
+
+    #[test]
+    fn test_t1_snapshot_invariants_under_concurrent_4k_write() {
+        let shm_name = format!("/nativis_test_t1_fixed_v2_{}", std::process::id());
+        let w = 3840u32;
+        let h = 2160u32;
+        let y_len = (w * h) as usize;
+        let uv_len = (w * (h / 2)) as usize;
+        let header_size = std::mem::size_of::<NativisFrameHeader>();
+        let att_size = std::mem::size_of::<NativisAttachment>();
+        let data_start = header_size + att_size * 2;
+        let total_size = data_start + y_len + uv_len;
+
+        let surface = ShmSurface::new(&shm_name, total_size, true).expect("create 4K SHM");
+        let handle = surface.acquire().expect("acquire");
+        let base_usize = handle.ptr as usize;
+
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop_prod = Arc::clone(&stop);
+
+        // Producer writes odd -> ~1ms realistic copy window -> even sequence
+        let producer = std::thread::spawn(move || {
+            let base = base_usize as *mut u8;
+            let mut fid = 1u64;
+            while !stop_prod.load(Ordering::Relaxed) {
+                unsafe {
+                    let seq_ptr =
+                        base.add(std::mem::offset_of!(NativisFrameHeader, sequence)) as *mut u64;
+                    std::ptr::write_volatile(seq_ptr, fid * 2 - 1);
+                    std::sync::atomic::fence(Ordering::Release);
+
+                    std::thread::sleep(Duration::from_millis(1));
+
+                    let att_y = NativisAttachment {
+                        usage: NATIVIS_ATTACHMENT_USAGE_COLOR,
+                        format: nativis_protocol::NATIVIS_FORMAT_NV12,
+                        width: w,
+                        height: h,
+                        stride: w,
+                        planes: 2,
+                        surface_index: 0,
+                        data_offset: data_start as u32,
+                    };
+                    let att_uv = NativisAttachment {
+                        usage: NATIVIS_ATTACHMENT_USAGE_COLOR,
+                        format: nativis_protocol::NATIVIS_FORMAT_NV12,
+                        width: w / 2,
+                        height: h / 2,
+                        stride: w,
+                        planes: 2,
+                        surface_index: 1,
+                        data_offset: (data_start + y_len) as u32,
+                    };
+                    let att_ptr = base.add(header_size) as *mut NativisAttachment;
+                    std::ptr::write(att_ptr, att_y);
+                    std::ptr::write(att_ptr.add(1), att_uv);
+
+                    let hdr = NativisFrameHeader {
+                        magic: nativis_protocol::NATIVIS_MAGIC,
+                        version: nativis_protocol::NATIVIS_VERSION,
+                        frame_id: fid,
+                        timestamp: fid * 16,
+                        sequence: fid * 2,
+                        attachment_count: 2,
+                        attachment_offset: header_size as u32,
+                        shm_size: total_size as u64,
+                        epoch: 1,
+                    };
+                    std::sync::atomic::fence(Ordering::Release);
+                    std::ptr::copy_nonoverlapping(&hdr as *const _ as *const u8, base, header_size);
+                    std::sync::atomic::fence(Ordering::Release);
+                }
+                fid += 1;
+                std::thread::sleep(Duration::from_millis(1));
+            }
+        });
+        let _prod_guard = ProducerGuard {
+            stop,
+            handle: Some(producer),
+        };
+
+        let shm_c_str = std::ffi::CString::new(shm_name).unwrap();
+        let ctx = nativis_create_with_shm(shm_c_str.as_ptr());
+        assert!(!ctx.is_null());
+
+        let mut ready_count = 0usize;
+        let mut view = NativisFrameView::empty();
+        for _ in 0..300 {
+            let status = nativis_acquire_frame(ctx, 0, &mut view);
+            match status {
+                NATIVIS_FRAME_STATUS_READY => {
+                    ready_count += 1;
+                    assert_eq!(view.format, nativis_protocol::NATIVIS_FORMAT_NV12);
+                    assert_eq!(view.width, 3840);
+                    assert_eq!(view.height, 2160);
+                    assert_view_invariants(ctx, &view);
+                }
+                NATIVIS_FRAME_STATUS_NOT_READY => {
+                    assert!(view.planes[0].data.is_null());
+                }
+                other => panic!("unexpected status {}", other),
+            }
+            nativis_end_frame(ctx);
+            std::thread::sleep(Duration::from_micros(300));
+        }
+        assert!(ready_count > 0, "consumer never observed a READY 4K frame");
+
+        nativis_destroy(ctx);
+    }
+
+    fn run_multi_consumer_stress(shm_name: &str, max_duration: Duration, target_calls: usize) {
+        let w = 3840u32;
+        let h = 2160u32;
+        let y_len = (w * h) as usize;
+        let uv_len = (w * (h / 2)) as usize;
+        let header_size = std::mem::size_of::<NativisFrameHeader>();
+        let att_size = std::mem::size_of::<NativisAttachment>();
+        let data_start = header_size + att_size * 2;
+        let total_size = data_start + y_len + uv_len;
+
+        let surface = ShmSurface::new(shm_name, total_size, true).expect("create 4K SHM");
+        let handle = surface.acquire().expect("acquire");
+        let base_usize = handle.ptr as usize;
+
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop_prod = Arc::clone(&stop);
+
+        // Write initial valid frame so consumers immediately have data
+        unsafe {
+            let att_y = NativisAttachment {
+                usage: NATIVIS_ATTACHMENT_USAGE_COLOR,
+                format: nativis_protocol::NATIVIS_FORMAT_NV12,
+                width: w,
+                height: h,
+                stride: w,
+                planes: 2,
+                surface_index: 0,
+                data_offset: data_start as u32,
+            };
+            let att_uv = NativisAttachment {
+                usage: NATIVIS_ATTACHMENT_USAGE_COLOR,
+                format: nativis_protocol::NATIVIS_FORMAT_NV12,
+                width: w / 2,
+                height: h / 2,
+                stride: w,
+                planes: 2,
+                surface_index: 1,
+                data_offset: (data_start + y_len) as u32,
+            };
+            let att_ptr = handle.ptr.add(header_size) as *mut NativisAttachment;
+            std::ptr::write(att_ptr, att_y);
+            std::ptr::write(att_ptr.add(1), att_uv);
+            let hdr = NativisFrameHeader {
+                magic: nativis_protocol::NATIVIS_MAGIC,
+                version: nativis_protocol::NATIVIS_VERSION,
+                frame_id: 1,
+                timestamp: 16,
+                sequence: 2,
+                attachment_count: 2,
+                attachment_offset: header_size as u32,
+                shm_size: total_size as u64,
+                epoch: 1,
+            };
+            std::ptr::copy_nonoverlapping(&hdr as *const _ as *const u8, handle.ptr, header_size);
+        }
+
+        let producer = std::thread::spawn(move || {
+            let base = base_usize as *mut u8;
+            let mut fid = 2u64;
+            while !stop_prod.load(Ordering::Relaxed) {
+                unsafe {
+                    let seq_ptr =
+                        base.add(std::mem::offset_of!(NativisFrameHeader, sequence)) as *mut u64;
+                    std::ptr::write_volatile(seq_ptr, fid * 2 - 1);
+                    std::sync::atomic::fence(Ordering::Release);
+
+                    std::ptr::write_volatile(base.add(data_start), (fid & 0xFF) as u8);
+                    std::ptr::write_volatile(
+                        base.add(data_start + y_len + uv_len - 1),
+                        (fid & 0xFF) as u8,
+                    );
+                    if fid.is_multiple_of(50) {
+                        std::thread::sleep(Duration::from_micros(200));
+                    }
+
+                    let hdr = NativisFrameHeader {
+                        magic: nativis_protocol::NATIVIS_MAGIC,
+                        version: nativis_protocol::NATIVIS_VERSION,
+                        frame_id: fid,
+                        timestamp: fid * 16,
+                        sequence: fid * 2,
+                        attachment_count: 2,
+                        attachment_offset: header_size as u32,
+                        shm_size: total_size as u64,
+                        epoch: 1,
+                    };
+                    std::sync::atomic::fence(Ordering::Release);
+                    std::ptr::copy_nonoverlapping(&hdr as *const _ as *const u8, base, header_size);
+                    std::sync::atomic::fence(Ordering::Release);
+                    std::thread::sleep(Duration::from_micros(200));
+                }
+                fid += 1;
+            }
+        });
+        let _prod_guard = ProducerGuard {
+            stop,
+            handle: Some(producer),
+        };
+
+        let total_done = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let ready_done = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let start = Instant::now();
+        let per_thread_target = target_calls.div_ceil(8);
+        let shm_c_str = std::ffi::CString::new(shm_name).unwrap();
+
+        let mut consumers = Vec::with_capacity(8);
+        for tid in 0..8 {
+            let c_str = shm_c_str.clone();
+            let done = Arc::clone(&total_done);
+            let ready = Arc::clone(&ready_done);
+            consumers.push(std::thread::spawn(move || {
+                let ctx = nativis_create_with_shm(c_str.as_ptr());
+                assert!(!ctx.is_null());
+                let mut view = NativisFrameView::empty();
+                let mut local_calls = 0usize;
+                while local_calls < per_thread_target && start.elapsed() < max_duration {
+                    let status = nativis_acquire_frame(ctx, 0, &mut view);
+                    match status {
+                        NATIVIS_FRAME_STATUS_READY => {
+                            ready.fetch_add(1, Ordering::Relaxed);
+                            assert_eq!(view.format, nativis_protocol::NATIVIS_FORMAT_NV12);
+                            assert_eq!(view.width, 3840);
+                            assert_eq!(view.height, 2160);
+                            assert_view_invariants(ctx, &view);
+                        }
+                        NATIVIS_FRAME_STATUS_NOT_READY => {
+                            assert!(view.planes[0].data.is_null());
+                        }
+                        other => panic!("thread {} unexpected status {}", tid, other),
+                    }
+                    nativis_end_frame(ctx);
+                    local_calls += 1;
+                    done.fetch_add(1, Ordering::Relaxed);
+                }
+                nativis_destroy(ctx);
+            }));
+        }
+
+        for c in consumers {
+            c.join().unwrap();
+        }
+
+        let ready = ready_done.load(Ordering::Relaxed);
+        let total = total_done.load(Ordering::Relaxed);
+        println!(
+            "[T6 STRESS] total_calls={} ready_calls={} elapsed={:?}",
+            total,
+            ready,
+            start.elapsed()
+        );
+        assert!(ready > 0);
+        assert!(total > 0);
+        if target_calls >= 1_000_000 {
+            assert!(
+                total >= target_calls,
+                "manual stress completed {} < target {}",
+                total,
+                target_calls
+            );
+        }
+    }
+
+    #[test]
+    fn test_t6_epoch_change_recovers_immediately() {
+        let shm_name = format!("/nativis_test_epoch_v2_{}", std::process::id());
+        let size = 65536;
+        let surface = ShmSurface::new(&shm_name, size, true).expect("create SHM");
+        let handle = surface.acquire().expect("acquire");
+
+        let header_size = std::mem::size_of::<NativisFrameHeader>();
+        let att_size = std::mem::size_of::<NativisAttachment>();
+        let data_offset = (header_size + att_size) as u32;
+
+        let write_frame = |fid: u64, epoch: u64, fill: u8| unsafe {
+            let data =
+                std::slice::from_raw_parts_mut(handle.ptr.add(data_offset as usize), 16 * 64);
+            data.fill(fill);
+            let att = NativisAttachment {
+                usage: NATIVIS_ATTACHMENT_USAGE_COLOR,
+                format: nativis_protocol::NATIVIS_FORMAT_RGBA8888,
+                width: 16,
+                height: 16,
+                stride: 64,
+                planes: 1,
+                surface_index: 0,
+                data_offset,
+            };
+            std::ptr::write(handle.ptr.add(header_size) as *mut NativisAttachment, att);
+            let hdr = NativisFrameHeader {
+                magic: nativis_protocol::NATIVIS_MAGIC,
+                version: nativis_protocol::NATIVIS_VERSION,
+                frame_id: fid,
+                timestamp: fid * 16,
+                sequence: fid * 2,
+                attachment_count: 1,
+                attachment_offset: header_size as u32,
+                shm_size: size as u64,
+                epoch,
+            };
+            std::ptr::copy_nonoverlapping(&hdr as *const _ as *const u8, handle.ptr, header_size);
+        };
+
+        write_frame(1, 100, 0xAA);
+        let shm_c_str = std::ffi::CString::new(shm_name).unwrap();
+        let ctx = nativis_create_with_shm(shm_c_str.as_ptr());
+
+        let mut view = NativisFrameView::empty();
+        assert_eq!(
+            nativis_acquire_frame(ctx, 0, &mut view),
+            NATIVIS_FRAME_STATUS_READY
+        );
+        assert_eq!(view.epoch, 100);
+        assert_eq!(view.frame_id, 1);
+        assert_view_invariants(ctx, &view);
+        nativis_end_frame(ctx);
+
+        // Epoch bumps while frame_id resets to 1 (simulates new session)
+        write_frame(1, 200, 0xBB);
+        let t0 = Instant::now();
+        assert_eq!(
+            nativis_acquire_frame(ctx, 0, &mut view),
+            NATIVIS_FRAME_STATUS_READY
+        );
+        assert!(t0.elapsed() < Duration::from_millis(20));
+        assert_eq!(view.epoch, 200);
+        assert_eq!(view.frame_id, 1);
+        assert_eq!(nativis_get_epoch(ctx), 200);
+        assert_view_invariants(ctx, &view);
+        nativis_end_frame(ctx);
+
+        nativis_destroy(ctx);
+    }
+
+    #[test]
+    fn test_t6_stress_8_consumers_ci_short() {
+        let shm_name = format!("/nativis_test_t6_ci_v2_{}", std::process::id());
+        run_multi_consumer_stress(&shm_name, Duration::from_secs(2), 100_000);
+    }
+
+    #[test]
+    #[ignore]
+    fn test_t6_stress_8_consumers_1m_manual() {
+        let shm_name = format!("/nativis_test_t6_1m_v2_{}", std::process::id());
+        run_multi_consumer_stress(&shm_name, Duration::from_secs(60), 1_000_000);
     }
 }
