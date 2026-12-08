@@ -20,8 +20,10 @@
 | `2ead9f4` | F3 | Decode-loop `swscale` downscale (`AREA` default), F4 CPU gate, `NATIVIS_VIDEO_DOWNSCALE=off\|auto\|cpu`, `NATIVIS_TARGET_RESOLUTION`, PR #17 1080p-in-4K SHM tests | `plugins/video_backend/src/lib.rs`, `nativis-platform/{kde-wayland,kde-x11}/plasma-plugin/src/lib.rs` | `git revert 2ead9f4` |
 | `2ea35bc` | F4 (exp) | Experimental VAAPI GPU-side `scale_vaapi` filter graph behind `NATIVIS_VIDEO_DOWNSCALE=gpu` | `plugins/video_backend/src/lib.rs` | `git revert 2ea35bc` |
 | `9416e8b` | F5 | `ImageBackend` reads `DisplayBoundsResource` & uses `Cover` semantics + unit tests | `plugins/image_backend/src/lib.rs` | `git revert 9416e8b` |
+| `7689757` | F1/F3 fix | Parse wrapped multi-line `Modes:` in `kscreen-doctor -o`; test padded `stride > width` (`2578x1080`, stride `2592`) in 4K SHM slot | `nativis-platform/kde-{wayland,x11}/{platform,plasma-plugin}/src/lib.rs` | `git revert 7689757` |
+| `c8fc730` | F3/F4/F5 fix | Fix `no downscale` reason logging on unknown/fitting bounds, pass `color_space`/`color_range`/`SAR` to `VaapiScaleGraph`, separate GPU `avg_scale_us`, log `ImageBackend` unknown bounds | `plugins/{video,image}_backend/src/lib.rs` | `git revert c8fc730` |
 
-*(Note: No commits touched `main`; nothing was pushed; temporary `examples/downscale_bench.rs` harness was removed before final check.)*
+*(Note: No commits touched `main`; nothing was pushed; temporary benchmark harnesses were removed before final check.)*
 
 ---
 
@@ -108,14 +110,23 @@ Measured against `ffmpeg -vf scale=1920:1080:flags=lanczos` 10-frame reference (
 
 ---
 
-## 5. Parked F4 Paths & Tradeoffs
+## 5. Parked Decisions, Defaults, & Tradeoffs
 
-1. **Promoting `scale_vaapi` from `gpu` opt-in to `auto`:**
+1. **`OutputInfo` / `Platform` ABI Contract [TRACED]:**
+   - **Parked alternative:** Adding physical-vs-logical flags or an `Option<Bounds>` method directly to `OutputInfo`/`Platform`.
+   - **Default chosen:** Keep `OutputInfo` and `Platform` contracts unchanged (`D1`/`D3`), represent unknown display bounds as an empty `Vec<OutputInfo>`, and publish POD `DisplayBoundsResource` into `ResourceManager` (`DISPLAY_BOUNDS_HANDLE`) in `src/main.rs`.
+2. **Default Savings Threshold (`< 81%` pixel area / ~90% linear scale) [PROVEN]:**
+   - **Parked alternative:** Always downscaling whenever target < source (even 1–5% differences).
+   - **Default chosen:** Skip CPU/GPU downscaling when `target_pixels >= 81%` of `source_pixels` (`BelowSavingsThreshold`), derived from F0 data where saving `<19%` (`<0.48 ms` Copy#2+SHM) does not justify `swscale` overhead.
+3. **Monitor Hotplug (No Event Listener) [TRACED]:**
+   - **Parked alternative:** Adding a live OS display-hotplug listener (`WM_DISPLAYCHANGE` / `wl_output` / `kscreen` DBus) that dynamically updates `DisplayBoundsResource` and reopens active video streams.
+   - **Default chosen:** Recompute bounds at daemon startup before initial `open()` (`src/main.rs:294-315`; `OpenAndSwap` reads the same `ResourceManager` because `nativis-runtime` does not own `Platform` per `D1`). **Consequence:** If a larger monitor is connected after daemon start, active video remains at the startup resolution until the daemon restarts (or wallpaper is reopened after daemon restart).
+4. **Promoting `scale_vaapi` from `gpu` opt-in to `auto` [PROVEN]:**
    - **Data here is decisive:** on Intel iHD VAAPI, `scale_vaapi` cuts CPU 71–90% and RAM 59–106 MB while holding full 60 fps (`test_4k60_vp9.mp4`) and eliminating CPU 10-bit `P010LE->NV12` swscale.
-   - **Why parked behind `NATIVIS_VIDEO_DOWNSCALE=gpu` in this branch:** Only tested on one Intel iHD (`26.1.5`) GPU. AMD Mesa VAAPI / older Intel `i965` / Linux release `bundle-ffmpeg` (`build-portable`) filter availability (`scale_vaapi` returns `NULL` from `avfilter_get_by_name` if not compiled in, triggering clean fallback) should be validated before making `gpu` default in `auto`.
-2. **Windows `ID3D11VideoProcessor` (`d3d11va` GPU scaling) [DOC / TRACED]:**
+   - **Why parked behind `NATIVIS_VIDEO_DOWNSCALE=gpu` in this branch:** Only tested on one Intel iHD (`26.1.5`) GPU. AMD Mesa VAAPI / older Intel `i965` / Linux release `bundle-ffmpeg` (`build-portable` in `ffmpeg-sys-next/build.rs` passes `--disable-autodetect` and only adds `--enable-vaapi` when `nativis-plugin-video/vaapi` is enabled) should be validated before making `gpu` default in `auto`. `VaapiScaleGraph::new` falls back cleanly if `scale_vaapi` is absent.
+5. **Windows `ID3D11VideoProcessor` (`d3d11va` GPU scaling) [DOC / TRACED]:**
    - `windows 0.58.0` (`Win32_Graphics_Direct3D11` already enabled in `nativis-platform/windows/Cargo.toml`) exposes `ID3D11VideoProcessorEnumerator` and `ID3D11VideoContext::VideoProcessorBlt` to resize `ID3D11Texture2D` NV12 subresources on-GPU (`zero_copy` and before readback). Parked because Linux host cannot compile/test Win32 DX11 APIs at runtime.
-3. **Offline disk transcode cache (`libx264` / NVENC / VAAPI encode) [DOC]:**
+6. **Offline disk transcode cache (`libx264` / NVENC / VAAPI encode) [DOC]:**
    - Rejected for default bundle: `ffmpeg-sys-next` `build-lib-x264` requires `build-license-gpl` (not enabled in Linux `release.yml` `bundle-ffmpeg`), adds multi-second first-open stalls and cache invalidation complexity, whereas hardware GPU scaling (`scale_vaapi` / `VideoProcessorBlt`) achieves sub-millisecond per-frame scaling with zero disk footprint.
 
 ---
@@ -123,15 +134,16 @@ Measured against `ffmpeg -vf scale=1920:1080:flags=lanczos` 10-frame reference (
 ## 6. Unverified Items & Exact Owner Verification Commands [`UNVERIFIED`]
 
 1. **Windows runtime & memory/GPU counters (`d3d11va` zero-copy, `d3d11va+cpu_readback`, software fallback, `win32` multi-monitor DPI):**
+   *(Cross-compilation from Linux via `cargo check --target x86_64-pc-windows-gnu -p nativis --no-default-features` passed; runtime execution on Windows is `UNVERIFIED`.)*
    ```powershell
    # Baseline (downscale disabled) for 60s on a 4K clip:
    $env:NATIVIS_VIDEO_DOWNSCALE = "off"
-   Start-Process .\target\release\nativis.exe -ArgumentList "--wallpaper path\to\4k.mp4"
+   Start-Process .\target\release\nativis.exe -ArgumentList "--no-gui", "path\to\4k.mp4"
    powershell -ExecutionPolicy Bypass -File .\scripts\win-mem-sample.ps1 -OutFile win-baseline.csv -DurationSeconds 60
 
    # With downscale enabled (auto and forced cpu):
    $env:NATIVIS_VIDEO_DOWNSCALE = "auto"
-   Start-Process .\target\release\nativis.exe -ArgumentList "--wallpaper path\to\4k.mp4"
+   Start-Process .\target\release\nativis.exe -ArgumentList "--no-gui", "path\to\4k.mp4"
    powershell -ExecutionPolicy Bypass -File .\scripts\win-mem-sample.ps1 -OutFile win-auto.csv -DurationSeconds 60
 
    # Force CPU swscale path if testing readback downscale:
@@ -140,15 +152,17 @@ Measured against `ffmpeg -vf scale=1920:1080:flags=lanczos` 10-frame reference (
    Verify in logs: `WindowsPlatform::outputs(): [0] ... scale=...`, `[NATIVIS VIDEO] downscale: ...` or `[NATIVIS VIDEO] no downscale (d3d11va+zero_copy bypasses CPU readback/swscale, source=...)`, and no visual cropping regressions across DPI-scaled monitors.
 
 2. **Live KDE Plasma desktop session (`plasmashell` + QML `NativisItem` Qt6/Qt5):**
-   - Live session was intentionally left untouched during all work (`/dev/shm/nativis_shm` and `/run/user/1000/nativis.sock` undisturbed).
-   - Verify interactively by setting `NATIVIS_VIDEO_DOWNSCALE=gpu` (on Wayland/X11 KDE with Intel/AMD VAAPI) or `NATIVIS_VIDEO_DOWNSCALE=cpu` vs `off`, confirming:
-     - `journalctl` / daemon stderr shows physical monitor pixels from `kscreen-doctor -o` (`DisplayBoundsResource`), NOT scaled logical coordinates;
-     - Hot-swapping from a 4K video (`downscale=off`) to downscaled (`downscale=gpu` / `cpu`) inside the existing 4K SHM buffer transitions cleanly in `plasmashell` with zero glitching or tearing.
+   *(Live session was intentionally left untouched during all work.)*
+   1. Stop any running daemon: `cargo run --release -- stop`.
+   2. Start baseline without downscale: `NATIVIS_VIDEO_DOWNSCALE=off cargo run --release -- --no-gui /path/to/4k.mp4`.
+   3. Confirm `plasmashell` renders full 4K smoothly (`journalctl` / stderr shows `no downscale (NATIVIS_VIDEO_DOWNSCALE=off)`).
+   4. Hot-swap to downscaled 1080p via IPC or restart with `NATIVIS_VIDEO_DOWNSCALE=gpu` (VAAPI) / `cpu`: confirm `Published display bounds` matches physical pixels from `kscreen-doctor -o` (not scaled logical `Geometry:`).
+   5. Visually inspect desktop playback for sharpness (4K->1080p), zero tearing/glitches during hot-swap inside the existing 4K SHM slot, and proper Fill/Cover framing on ultrawide/multi-monitor setups.
 
 ---
 
 ## 7. Known Uncertainties & Caveats
 
 1. **`test_4k30_vp9_10bit.mp4` `avg_transfer_us` variance on CPU run:** F0 unscaled `avg_transfer_us` was `19,828 µs` vs `28.7 ms` during the F3 `AREA` CPU run, lowering F3 CPU 10-bit FPS to `27.4` despite `avg_scale_us` dropping `11,445 -> 7,195 µs`. Root cause is likely GPU/PCIe clock state during long benchmark sequences rather than CPU scaling; with `scale_vaapi` (`gpu`), `avg_transfer_us` dropped cleanly to `13,182 µs` at locked `30.0 fps`.
-2. **Linux `bundle-ffmpeg` feature:** Workspace tests and benchmarks ran against Fedora's dynamic system FFmpeg (`8.1.3`). Release CI builds Linux with `--features nativis-plugin-video/bundle-ffmpeg` (`build-portable`), which enables `avfilter` (`--enable-avfilter`), but `scale_vaapi` availability inside `build-portable` without system VAAPI dev headers is unverified (`VaapiScaleGraph::new` falls back cleanly if `scale_vaapi` is missing).
+2. **Linux `bundle-ffmpeg` feature [TRACED]:** Workspace tests and benchmarks ran against Fedora's dynamic system FFmpeg (`8.1.3`). In `ffmpeg-sys-next/build.rs`, `build-portable` enables `avfilter` (via `ffmpeg-next` default `filter` feature) while passing `--disable-autodetect`, so `scale_vaapi` is only compiled into FFmpeg when `nativis-plugin-video/vaapi` (`ffmpeg-sys-next/build-vaapi`) is also enabled; otherwise `VaapiScaleGraph::new` falls back cleanly when `avfilter_get_by_name("scale_vaapi")` returns `NULL`.
 3. **10-bit software/VAAPI `auto` threshold:** Because 10-bit `P010LE -> NV12` already invokes `swscale`, `auto` allows downscaling (`+0.36 pp <= +0.50 pp`). On slower laptops/GPUs, `NATIVIS_VIDEO_DOWNSCALE=gpu` (with VAAPI) or `off` can override cleanly via environment variable.
