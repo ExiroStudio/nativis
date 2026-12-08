@@ -99,6 +99,7 @@ enum DownscalePreference {
     Off,
     Auto,
     Cpu,
+    Gpu,
 }
 
 impl DownscalePreference {
@@ -112,6 +113,7 @@ impl DownscalePreference {
             "" | "auto" => Self::Auto,
             "off" | "0" | "false" => Self::Off,
             "cpu" => Self::Cpu,
+            "gpu" => Self::Gpu,
             value => {
                 warn!(
                     value,
@@ -127,6 +129,7 @@ impl DownscalePreference {
             Self::Off => "off",
             Self::Auto => "auto",
             Self::Cpu => "cpu",
+            Self::Gpu => "gpu",
         }
     }
 }
@@ -195,7 +198,7 @@ fn should_enable_cpu_downscale(
     is_nv12_source: bool,
 ) -> bool {
     match pref {
-        DownscalePreference::Off => false,
+        DownscalePreference::Off | DownscalePreference::Gpu => false,
         DownscalePreference::Cpu => true,
         // F4 gate: HW-decoded 8-bit NV12 readback already transfers NV12 directly;
         // running CPU swscale on top adds >+0.5pp system CPU (4K30 VAAPI) and drops 4K60
@@ -203,6 +206,183 @@ fn should_enable_cpu_downscale(
         // Non-NV12 sources (e.g. SW YUV420P or HW P010LE) already execute swscale to emit NV12,
         // so single-pass downscale saves RAM without an extra scaler pass.
         DownscalePreference::Auto => hw_device.is_none() || !is_nv12_source,
+    }
+}
+
+struct VaapiScaleGraph {
+    graph: *mut ffi::AVFilterGraph,
+    src_ctx: *mut ffi::AVFilterContext,
+    sink_ctx: *mut ffi::AVFilterContext,
+    src_w: u32,
+    src_h: u32,
+    dst_w: u32,
+    dst_h: u32,
+    hw_frames_ctx_ptr: usize,
+}
+
+impl VaapiScaleGraph {
+    unsafe fn new(
+        hw_frames_ctx: *mut ffi::AVBufferRef,
+        pix_fmt: ffi::AVPixelFormat,
+        src_w: u32,
+        src_h: u32,
+        dst_w: u32,
+        dst_h: u32,
+        tb: ffmpeg::Rational,
+    ) -> std::result::Result<Self, String> {
+        let mut graph = ffi::avfilter_graph_alloc();
+        if graph.is_null() {
+            return Err("avfilter_graph_alloc failed".to_owned());
+        }
+
+        let buf_filter = ffi::avfilter_get_by_name(c"buffer".as_ptr());
+        let scale_filter = ffi::avfilter_get_by_name(c"scale_vaapi".as_ptr());
+        let sink_filter = ffi::avfilter_get_by_name(c"buffersink".as_ptr());
+        if buf_filter.is_null() || scale_filter.is_null() || sink_filter.is_null() {
+            ffi::avfilter_graph_free(&mut graph);
+            return Err(
+                "required libavfilter filters (buffer/scale_vaapi/buffersink) unavailable"
+                    .to_owned(),
+            );
+        }
+
+        let src_ctx = ffi::avfilter_graph_alloc_filter(graph, buf_filter, c"in".as_ptr());
+        if src_ctx.is_null() {
+            ffi::avfilter_graph_free(&mut graph);
+            return Err("avfilter_graph_alloc_filter(buffer) failed".to_owned());
+        }
+
+        let par = ffi::av_buffersrc_parameters_alloc();
+        if par.is_null() {
+            ffi::avfilter_graph_free(&mut graph);
+            return Err("av_buffersrc_parameters_alloc failed".to_owned());
+        }
+        (*par).format = pix_fmt as i32;
+        (*par).width = src_w as i32;
+        (*par).height = src_h as i32;
+        (*par).time_base = ffi::AVRational {
+            num: if tb.numerator() > 0 {
+                tb.numerator()
+            } else {
+                1
+            },
+            den: if tb.denominator() > 0 {
+                tb.denominator()
+            } else {
+                1000
+            },
+        };
+        (*par).hw_frames_ctx = hw_frames_ctx;
+        let ret = ffi::av_buffersrc_parameters_set(src_ctx, par);
+        ffi::av_free(par as *mut std::ffi::c_void);
+        if ret < 0 {
+            ffi::avfilter_graph_free(&mut graph);
+            return Err(format!("av_buffersrc_parameters_set failed: {ret}"));
+        }
+
+        let ret = ffi::avfilter_init_str(src_ctx, std::ptr::null());
+        if ret < 0 {
+            ffi::avfilter_graph_free(&mut graph);
+            return Err(format!("avfilter_init_str(buffer) failed: {ret}"));
+        }
+
+        let scale_args = std::ffi::CString::new(format!("w={dst_w}:h={dst_h}:format=nv12"))
+            .map_err(|e| {
+                ffi::avfilter_graph_free(&mut graph);
+                format!("CString failed: {e}")
+            })?;
+        let mut scale_ctx: *mut ffi::AVFilterContext = std::ptr::null_mut();
+        let ret = ffi::avfilter_graph_create_filter(
+            &mut scale_ctx,
+            scale_filter,
+            c"scale".as_ptr(),
+            scale_args.as_ptr(),
+            std::ptr::null_mut(),
+            graph,
+        );
+        if ret < 0 || scale_ctx.is_null() {
+            ffi::avfilter_graph_free(&mut graph);
+            return Err(format!(
+                "avfilter_graph_create_filter(scale_vaapi) failed: {ret}"
+            ));
+        }
+
+        let mut sink_ctx: *mut ffi::AVFilterContext = std::ptr::null_mut();
+        let ret = ffi::avfilter_graph_create_filter(
+            &mut sink_ctx,
+            sink_filter,
+            c"out".as_ptr(),
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+            graph,
+        );
+        if ret < 0 || sink_ctx.is_null() {
+            ffi::avfilter_graph_free(&mut graph);
+            return Err(format!(
+                "avfilter_graph_create_filter(buffersink) failed: {ret}"
+            ));
+        }
+
+        if ffi::avfilter_link(src_ctx, 0, scale_ctx, 0) < 0
+            || ffi::avfilter_link(scale_ctx, 0, sink_ctx, 0) < 0
+            || ffi::avfilter_graph_config(graph, std::ptr::null_mut()) < 0
+        {
+            ffi::avfilter_graph_free(&mut graph);
+            return Err("avfilter link/config for scale_vaapi failed".to_owned());
+        }
+
+        Ok(Self {
+            graph,
+            src_ctx,
+            sink_ctx,
+            src_w,
+            src_h,
+            dst_w,
+            dst_h,
+            hw_frames_ctx_ptr: (*hw_frames_ctx).data as usize,
+        })
+    }
+
+    fn matches(
+        &self,
+        src_w: u32,
+        src_h: u32,
+        dst_w: u32,
+        dst_h: u32,
+        hw_frames_ctx_ptr: usize,
+    ) -> bool {
+        self.src_w == src_w
+            && self.src_h == src_h
+            && self.dst_w == dst_w
+            && self.dst_h == dst_h
+            && self.hw_frames_ctx_ptr == hw_frames_ctx_ptr
+    }
+
+    unsafe fn scale(
+        &mut self,
+        src_hw: &ffmpeg::util::frame::video::Video,
+        dst_hw: &mut ffmpeg::util::frame::video::Video,
+    ) -> std::result::Result<(), i32> {
+        let ret = ffi::av_buffersrc_write_frame(self.src_ctx, src_hw.as_ptr());
+        if ret < 0 {
+            return Err(ret);
+        }
+        ffi::av_frame_unref(dst_hw.as_mut_ptr());
+        let ret = ffi::av_buffersink_get_frame(self.sink_ctx, dst_hw.as_mut_ptr());
+        if ret < 0 {
+            return Err(ret);
+        }
+        Ok(())
+    }
+}
+
+impl Drop for VaapiScaleGraph {
+    fn drop(&mut self) {
+        if !self.graph.is_null() {
+            unsafe {
+                ffi::avfilter_graph_free(&mut self.graph);
+            }
+        }
     }
 }
 
@@ -1121,9 +1301,12 @@ fn decoder_thread(
         }
 
         let mut raw = ffmpeg::util::frame::video::Video::empty();
+        let mut gpu_scaled_hw = ffmpeg::util::frame::video::Video::empty();
         let mut transferred = ffmpeg::util::frame::video::Video::empty();
         let mut nv12 = ffmpeg::util::frame::video::Video::empty();
         let mut scaler: Option<(Pixel, u32, u32, u32, u32, ScaleFlags, Scaler)> = None;
+        let mut vaapi_scaler: Option<VaapiScaleGraph> = None;
+        let mut vaapi_scale_failed = false;
         let mut restart_with_software = false;
 
         let downscale_pref = DownscalePreference::from_environment();
@@ -1277,13 +1460,99 @@ fn decoder_thread(
                     }
                     let _ = logged_zero_copy_downscale;
 
+                    let mut gpu_downscaled = false;
                     let source = if let Some(state) = hardware.as_ref() {
                         if raw.format() == Pixel::from(state.pixel_format) {
+                            if downscale_pref == DownscalePreference::Gpu
+                                && state.device_name == "vaapi"
+                                && !vaapi_scale_failed
+                            {
+                                let raw_w = raw.width();
+                                let raw_h = raw.height();
+                                let hw_frames_ctx = unsafe { (*raw.as_ptr()).hw_frames_ctx };
+                                let hw_frames_data = if hw_frames_ctx.is_null() {
+                                    0
+                                } else {
+                                    unsafe { (*hw_frames_ctx).data as usize }
+                                };
+                                let gpu_decision = scale::compute_target_size(
+                                    raw_w,
+                                    raw_h,
+                                    &monitor_bounds,
+                                    scale::TargetSizeMode::Cover,
+                                );
+                                if gpu_decision.should_downscale && hw_frames_data != 0 {
+                                    let needs_new = vaapi_scaler.as_ref().is_none_or(|g| {
+                                        !g.matches(
+                                            raw_w,
+                                            raw_h,
+                                            gpu_decision.width,
+                                            gpu_decision.height,
+                                            hw_frames_data,
+                                        )
+                                    });
+                                    if needs_new {
+                                        match unsafe {
+                                            VaapiScaleGraph::new(
+                                                hw_frames_ctx,
+                                                state.pixel_format,
+                                                raw_w,
+                                                raw_h,
+                                                gpu_decision.width,
+                                                gpu_decision.height,
+                                                tb,
+                                            )
+                                        } {
+                                            Ok(g) => {
+                                                info!(
+                                                    "[NATIVIS VIDEO] GPU scale_vaapi initialized: {}x{} -> {}x{} nv12 (bounds={}, reason={:?})",
+                                                    raw_w,
+                                                    raw_h,
+                                                    gpu_decision.width,
+                                                    gpu_decision.height,
+                                                    bounds_source,
+                                                    gpu_decision.reason
+                                                );
+                                                vaapi_scaler = Some(g);
+                                            }
+                                            Err(err) => {
+                                                warn!(
+                                                    "[NATIVIS VIDEO] GPU scale_vaapi init failed ({}); disabling GPU downscale for this stream",
+                                                    err
+                                                );
+                                                vaapi_scaler = None;
+                                                vaapi_scale_failed = true;
+                                            }
+                                        }
+                                    }
+                                    if let Some(graph) = vaapi_scaler.as_mut() {
+                                        match unsafe { graph.scale(&raw, &mut gpu_scaled_hw) } {
+                                            Ok(()) => {
+                                                gpu_downscaled = true;
+                                            }
+                                            Err(code) => {
+                                                warn!(
+                                                    "[NATIVIS VIDEO] GPU scale_vaapi frame failed (code={}); falling back to unscaled VAAPI readback",
+                                                    code
+                                                );
+                                                vaapi_scaler = None;
+                                                vaapi_scale_failed = true;
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+
                             unsafe {
+                                let transfer_src_ptr = if gpu_downscaled {
+                                    gpu_scaled_hw.as_ptr()
+                                } else {
+                                    raw.as_ptr()
+                                };
                                 ffi::av_frame_unref(transferred.as_mut_ptr());
                                 if ffi::av_hwframe_transfer_data(
                                     transferred.as_mut_ptr(),
-                                    raw.as_ptr(),
+                                    transfer_src_ptr,
                                     0,
                                 ) < 0
                                 {
@@ -1320,7 +1589,14 @@ fn decoder_thread(
                         is_nv12_source,
                     );
 
-                    let decision = if last_decision_src
+                    let decision = if gpu_downscaled {
+                        scale::TargetSizeDecision {
+                            width: source_width,
+                            height: source_height,
+                            should_downscale: false,
+                            reason: scale::DownscaleDecisionReason::Downscaled,
+                        }
+                    } else if last_decision_src
                         == Some((source_width, source_height, cpu_downscale_allowed))
                     {
                         cached_decision.unwrap()
@@ -1356,6 +1632,8 @@ fn decoder_thread(
                         } else {
                             let reason_label = if downscale_pref == DownscalePreference::Off {
                                 "NATIVIS_VIDEO_DOWNSCALE=off"
+                            } else if downscale_pref == DownscalePreference::Gpu {
+                                "GPU scale_vaapi skipped or unavailable"
                             } else if !cpu_downscale_allowed {
                                 "auto gate disabled CPU downscale on this path (opt-in via NATIVIS_VIDEO_DOWNSCALE=cpu)"
                             } else {
@@ -1555,7 +1833,9 @@ fn decoder_thread(
                             window_readback_frames,
                             hardware.as_ref().map(|s| s.device_name),
                         );
-                        let downscale_state = if decision.should_downscale {
+                        let downscale_state = if gpu_downscaled {
+                            "gpu"
+                        } else if decision.should_downscale {
                             downscale_pref.as_str()
                         } else {
                             "none"
@@ -1750,6 +2030,7 @@ mod tests {
             DownscalePreference::Auto
         );
         assert_eq!(DownscalePreference::parse("cpu"), DownscalePreference::Cpu);
+        assert_eq!(DownscalePreference::parse("gpu"), DownscalePreference::Gpu);
         assert_eq!(
             DownscalePreference::parse("unknown_val"),
             DownscalePreference::Auto
@@ -1770,6 +2051,11 @@ mod tests {
             DownscalePreference::Off,
             None,
             false
+        ));
+        assert!(!should_enable_cpu_downscale(
+            DownscalePreference::Gpu,
+            Some("vaapi"),
+            true
         ));
         assert!(should_enable_cpu_downscale(
             DownscalePreference::Auto,
