@@ -454,7 +454,15 @@ pub fn parse_kscreen_doctor_outputs(raw: &str) -> Vec<nativis_core::platform::Ou
                     cur.active_mode = Some(m);
                 }
             }
-        } else if cur.in_modes && !trimmed.contains(':') {
+        } else if cur.in_modes
+            && trimmed
+                .split_whitespace()
+                .next()
+                .and_then(|tok| tok.split_once(':'))
+                .is_some_and(|(id, rest)| {
+                    !id.is_empty() && id.bytes().all(|b| b.is_ascii_digit()) && rest.contains('x')
+                })
+        {
             for tok in trimmed.split_whitespace() {
                 if let Some(m) = parse_mode_token(tok) {
                     cur.active_mode = Some(m);
@@ -868,5 +876,25 @@ DP-2 connected 2560x1440+3840+0 (normal left inverted right x axis y axis) 600mm
         assert!(!outputs[1].is_primary);
 
         assert!(parse_xrandr_outputs("").is_empty());
+    }
+
+    #[test]
+    fn parses_wrapped_multiline_modes_list() {
+        let sample = "\
+Output: 1 DP-1 uuid-wrap
+\tenabled
+\tconnected
+\tpriority 1
+\tModes:  1:3840x2160@60.00  2:2560x1440@60.00
+\t        3:1920x1080@144.00*!  4:1280x720@60.00
+\tCustom modes: None
+\tGeometry: 0,0 1920x1080
+\tScale: 1
+\tRotation: 1
+";
+        let outputs = parse_kscreen_doctor_outputs(sample);
+        assert_eq!(outputs.len(), 1);
+        assert_eq!((outputs[0].width, outputs[0].height), (1920, 1080));
+        assert_eq!(outputs[0].refresh_rate_mhz, 144000);
     }
 }

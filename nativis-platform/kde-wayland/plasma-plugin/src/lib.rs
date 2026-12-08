@@ -2239,6 +2239,45 @@ mod tests {
         assert_view_invariants(ctx, &view);
         nativis_end_frame(ctx);
 
+        // Also verify a downscaled ultrawide frame with padded stride (2578x1080, stride=2592 > width)
+        let h_uw = resources.register(Box::new(PlanarBuffer {
+            format: PixelFormat::Nv12,
+            width: 2578,
+            height: 1080,
+            planes: vec![
+                PlaneDesc {
+                    data: Arc::from(vec![0x55; 2592 * 1080]),
+                    stride: 2592,
+                },
+                PlaneDesc {
+                    data: Arc::from(vec![0x66; 2592 * 540]),
+                    stride: 2592,
+                },
+            ],
+        }));
+        sink.submit(Frame::new(
+            h_uw,
+            2578,
+            1080,
+            Duration::from_millis(50),
+            true,
+        ))
+        .expect("submit padded 2578x1080 frame into 4K SHM");
+        resources.free(h_uw);
+
+        assert_eq!(
+            nativis_acquire_frame(ctx, 0, &mut view),
+            NATIVIS_FRAME_STATUS_READY
+        );
+        assert_eq!((view.width, view.height), (2578, 1080));
+        assert_eq!(view.planes[0].stride, 2592);
+        assert_eq!(view.planes[0].len, 2592 * 1080);
+        assert_eq!((view.planes[1].width, view.planes[1].height), (1289, 540));
+        assert_eq!(view.planes[1].stride, 2592);
+        assert_eq!(view.planes[1].len, 2592 * 540);
+        assert_view_invariants(ctx, &view);
+        nativis_end_frame(ctx);
+
         nativis_destroy(ctx);
     }
 }
