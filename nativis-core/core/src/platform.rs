@@ -54,30 +54,36 @@ pub trait Platform {
     fn create_sink(&self, resources: &ResourceManager) -> Result<Box<dyn FrameSink>>;
 
     /// Enumerate all active displays/monitors on this platform (Phase 3).
+    /// Returns an empty list if display dimensions cannot be reliably detected
+    /// (unknown != 1920x1080; callers must not downscale when unknown).
     fn outputs(&self) -> Vec<OutputInfo> {
         #[cfg(target_os = "linux")]
         {
-            let detected = detect_linux_drm_outputs();
-            if !detected.is_empty() {
-                return detected;
-            }
+            detect_linux_drm_outputs()
         }
-        vec![OutputInfo {
-            id: "default".to_string(),
-            name: "Primary Display".to_string(),
-            x: 0,
-            y: 0,
-            width: 1920,
-            height: 1080,
-            scale_factor: 1.0,
-            refresh_rate_mhz: 60000,
-            is_primary: true,
-        }]
+        #[cfg(not(target_os = "linux"))]
+        {
+            Vec::new()
+        }
     }
 
     /// Attach an event sender so platform components (throttler, display hooks)
     /// can send pause/resume/redraw events directly to the conductor.
     fn set_event_sender(&mut self, _sender: PlatformEventSender) {}
+}
+
+#[cfg(target_os = "linux")]
+fn parse_drm_mode_dimensions(modes_text: &str) -> Option<(u32, u32)> {
+    let first_line = modes_text.lines().next()?.trim();
+    let (w_str, h_str) = first_line.split_once('x')?;
+    let w = w_str.trim().parse::<u32>().ok()?;
+    let h_digits: String = h_str.chars().take_while(|c| c.is_ascii_digit()).collect();
+    let h = h_digits.parse::<u32>().ok()?;
+    if w > 0 && h > 0 {
+        Some((w, h))
+    } else {
+        None
+    }
 }
 
 #[cfg(target_os = "linux")]
@@ -97,21 +103,13 @@ fn detect_linux_drm_outputs() -> Vec<OutputInfo> {
             if let Ok(status) = fs::read_to_string(&status_file) {
                 if status.trim() == "connected" {
                     let connector = file_name.split_once('-').map(|x| x.1).unwrap_or(file_name);
-                    let mut width = 1920;
-                    let mut height = 1080;
-
                     let modes_file = path.join("modes");
-                    if let Ok(modes) = fs::read_to_string(&modes_file) {
-                        if let Some(first_line) = modes.lines().next() {
-                            if let Some((w_str, h_str)) = first_line.split_once('x') {
-                                if let (Ok(w), Ok(h)) = (w_str.parse::<u32>(), h_str.parse::<u32>())
-                                {
-                                    width = w;
-                                    height = h;
-                                }
-                            }
-                        }
-                    }
+                    let Some((width, height)) = fs::read_to_string(&modes_file)
+                        .ok()
+                        .and_then(|modes| parse_drm_mode_dimensions(&modes))
+                    else {
+                        continue;
+                    };
 
                     let is_primary = outputs.is_empty();
                     outputs.push(OutputInfo {
@@ -130,4 +128,20 @@ fn detect_linux_drm_outputs() -> Vec<OutputInfo> {
         }
     }
     outputs
+}
+
+#[cfg(all(test, target_os = "linux"))]
+mod tests {
+    use super::parse_drm_mode_dimensions;
+
+    #[test]
+    fn drm_mode_parser_returns_none_instead_of_fake_1080p() {
+        assert_eq!(parse_drm_mode_dimensions(""), None);
+        assert_eq!(parse_drm_mode_dimensions("invalid"), None);
+        assert_eq!(parse_drm_mode_dimensions("0x1080"), None);
+        assert_eq!(
+            parse_drm_mode_dimensions("3840x2160\n1920x1080\n"),
+            Some((3840, 2160))
+        );
+    }
 }

@@ -289,6 +289,31 @@ fn run_daemon(initial_wallpaper: Option<&str>) -> Result<()> {
     platform.bootstrap(false)?;
     let sink = platform.create_sink(&resources)?;
 
+    // Publish physical display bounds after bootstrap (e.g. after DPI awareness on Windows).
+    // If no active outputs are detected, clear bounds and log so backends do not downscale blindly.
+    let output_sizes: Vec<(u32, u32)> = platform
+        .outputs()
+        .into_iter()
+        .map(|o| (o.width, o.height))
+        .collect();
+    if let Some(bounds) = nativis_core::DisplayBoundsResource::from_outputs(&output_sizes) {
+        info!(
+            "Published display bounds: max={}x{} across {} output(s): {:?}",
+            bounds.max_width,
+            bounds.max_height,
+            bounds.outputs().len(),
+            bounds
+                .outputs()
+                .iter()
+                .map(|o| format!("{}x{}", o.width, o.height))
+                .collect::<Vec<_>>()
+        );
+        resources.set_display_bounds(bounds);
+    } else {
+        resources.clear_display_bounds();
+        info!("Display bounds unknown (platform.outputs() returned no active modes); video/image downscale disabled");
+    }
+
     // 2. Start IPC Server Listener
     let _ipc_handle = start_ipc_server(
         command_tx.clone(),

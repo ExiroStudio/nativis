@@ -22,4 +22,7 @@ pub use clock::MediaClock;
 pub use contract::{Frame, FrameSink, FrameStatus, MediaBackend, MediaCapability, ResourceHandle};
 pub use event::EngineEvent;
 pub use platform::Platform;
-pub use resource::{CpuBuffer, GpuDeviceResource, GpuTextureResource, Resource, ResourceManager};
+pub use resource::{
+    CpuBuffer, DisplayBoundsResource, DisplayOutputSize, GpuDeviceResource, GpuTextureResource,
+    Resource, ResourceManager, MAX_DISPLAY_OUTPUTS,
+};

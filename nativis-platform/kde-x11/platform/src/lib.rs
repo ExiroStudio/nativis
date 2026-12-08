@@ -285,6 +285,323 @@ impl Platform for KdePlatform {
             ShmSink::new("/nativis_shm", shm_size, resources.clone()).map_err(|e| anyhow!(e))?;
         Ok(Box::new(sink))
     }
+
+    fn outputs(&self) -> Vec<nativis_core::platform::OutputInfo> {
+        if let Ok(output) = Command::new("kscreen-doctor").arg("-o").output() {
+            if output.status.success() {
+                let text = String::from_utf8_lossy(&output.stdout);
+                let parsed = parse_kscreen_doctor_outputs(&text);
+                if !parsed.is_empty() {
+                    return parsed;
+                }
+            }
+        }
+
+        if let Ok(output) = Command::new("xrandr").arg("--query").output() {
+            if output.status.success() {
+                let text = String::from_utf8_lossy(&output.stdout);
+                let parsed = parse_xrandr_outputs(&text);
+                if !parsed.is_empty() {
+                    return parsed;
+                }
+            }
+        }
+
+        warn!("KDE X11 output detection failed (kscreen-doctor and xrandr yielded no active outputs); reporting unknown bounds");
+        Vec::new()
+    }
+}
+
+fn strip_ansi_escapes(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    let mut chars = input.chars().peekable();
+    while let Some(c) = chars.next() {
+        if c == '\x1b' {
+            if chars.peek() == Some(&'[') {
+                chars.next();
+                for nc in chars.by_ref() {
+                    if nc.is_ascii_alphabetic() {
+                        break;
+                    }
+                }
+            }
+        } else {
+            out.push(c);
+        }
+    }
+    out
+}
+
+fn parse_mode_token(token: &str) -> Option<(u32, u32, u32)> {
+    if !token.contains('*') {
+        return None;
+    }
+    let after_colon = token.split_once(':').map(|(_, r)| r).unwrap_or(token);
+    let (res_part, rate_part) = match after_colon.split_once('@') {
+        Some((r, hz)) => (r, Some(hz)),
+        None => (after_colon.trim_end_matches(['*', '!']), None),
+    };
+    let (w_str, h_str) = res_part.split_once('x')?;
+    let w = w_str.trim().parse::<u32>().ok()?;
+    let h = h_str.trim().parse::<u32>().ok()?;
+    if w == 0 || h == 0 {
+        return None;
+    }
+    let refresh_mhz = rate_part
+        .and_then(|s| s.trim_end_matches(['*', '!']).parse::<f64>().ok())
+        .map(|hz| (hz * 1000.0).round() as u32)
+        .filter(|&mhz| mhz > 0)
+        .unwrap_or(60000);
+    Some((w, h, refresh_mhz))
+}
+
+/// Parses `kscreen-doctor -o` output into physical-pixel `OutputInfo` entries.
+pub fn parse_kscreen_doctor_outputs(raw: &str) -> Vec<nativis_core::platform::OutputInfo> {
+    let clean = strip_ansi_escapes(raw);
+
+    struct PendingOutput {
+        id: String,
+        name: String,
+        enabled: bool,
+        connected: bool,
+        priority: Option<u32>,
+        x: i32,
+        y: i32,
+        scale: f64,
+        rotation: u32,
+        active_mode: Option<(u32, u32, u32)>,
+        in_modes: bool,
+    }
+
+    let mut pending: Vec<PendingOutput> = Vec::new();
+    let mut current: Option<PendingOutput> = None;
+
+    for raw_line in clean.lines() {
+        let trimmed = raw_line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        if let Some(rest) = trimmed.strip_prefix("Output:") {
+            if let Some(prev) = current.take() {
+                pending.push(prev);
+            }
+            let mut parts = rest.split_whitespace();
+            let idx_str = parts.next().unwrap_or("0");
+            let name = parts.next().unwrap_or("unknown").to_string();
+            let uuid = parts.next().unwrap_or(idx_str).to_string();
+            current = Some(PendingOutput {
+                id: uuid,
+                name,
+                enabled: false,
+                connected: false,
+                priority: None,
+                x: 0,
+                y: 0,
+                scale: 1.0,
+                rotation: 1,
+                active_mode: None,
+                in_modes: false,
+            });
+            continue;
+        }
+
+        let Some(ref mut cur) = current else {
+            continue;
+        };
+
+        if trimmed == "enabled" {
+            cur.enabled = true;
+            cur.in_modes = false;
+        } else if trimmed == "disabled" {
+            cur.enabled = false;
+            cur.in_modes = false;
+        } else if trimmed == "connected" {
+            cur.connected = true;
+            cur.in_modes = false;
+        } else if trimmed == "disconnected" {
+            cur.connected = false;
+            cur.in_modes = false;
+        } else if let Some(prio) = trimmed.strip_prefix("priority ") {
+            cur.in_modes = false;
+            cur.priority = prio.trim().parse::<u32>().ok();
+        } else if let Some(scale_str) = trimmed.strip_prefix("Scale:") {
+            cur.in_modes = false;
+            if let Ok(s) = scale_str.trim().parse::<f64>() {
+                if s > 0.0 {
+                    cur.scale = s;
+                }
+            }
+        } else if let Some(rot_str) = trimmed.strip_prefix("Rotation:") {
+            cur.in_modes = false;
+            if let Ok(r) = rot_str.trim().parse::<u32>() {
+                cur.rotation = r;
+            }
+        } else if let Some(geom) = trimmed.strip_prefix("Geometry:") {
+            cur.in_modes = false;
+            let mut gparts = geom.split_whitespace();
+            if let Some(pos) = gparts.next() {
+                if let Some((xs, ys)) = pos.split_once(',') {
+                    if let (Ok(x), Ok(y)) = (xs.parse::<i32>(), ys.parse::<i32>()) {
+                        cur.x = x;
+                        cur.y = y;
+                    }
+                }
+            }
+        } else if let Some(modes_rest) = trimmed.strip_prefix("Modes:") {
+            cur.in_modes = true;
+            for tok in modes_rest.split_whitespace() {
+                if let Some(m) = parse_mode_token(tok) {
+                    cur.active_mode = Some(m);
+                }
+            }
+        } else if cur.in_modes && !trimmed.contains(':') {
+            for tok in trimmed.split_whitespace() {
+                if let Some(m) = parse_mode_token(tok) {
+                    cur.active_mode = Some(m);
+                }
+            }
+        } else {
+            cur.in_modes = false;
+        }
+    }
+    if let Some(last) = current {
+        pending.push(last);
+    }
+
+    let mut out: Vec<nativis_core::platform::OutputInfo> = Vec::new();
+    let has_priority_one = pending
+        .iter()
+        .any(|p| p.enabled && p.connected && p.active_mode.is_some() && p.priority == Some(1));
+
+    for p in pending {
+        if !p.enabled || !p.connected {
+            continue;
+        }
+        let Some((mut width, mut height, refresh_rate_mhz)) = p.active_mode else {
+            continue;
+        };
+        if p.rotation == 2 || p.rotation == 8 {
+            std::mem::swap(&mut width, &mut height);
+        }
+        let is_primary = if has_priority_one {
+            p.priority == Some(1)
+        } else {
+            out.is_empty()
+        };
+        out.push(nativis_core::platform::OutputInfo {
+            id: p.id,
+            name: p.name,
+            x: p.x,
+            y: p.y,
+            width,
+            height,
+            scale_factor: p.scale,
+            refresh_rate_mhz,
+            is_primary,
+        });
+    }
+    out
+}
+
+/// Fallback parser for `xrandr --query` output on X11 sessions without KScreen.
+pub fn parse_xrandr_outputs(raw: &str) -> Vec<nativis_core::platform::OutputInfo> {
+    let mut outputs = Vec::new();
+    let mut current_name: Option<String> = None;
+    let mut current_primary = false;
+    let mut current_pos: (i32, i32) = (0, 0);
+    let mut current_geom_size: Option<(u32, u32)> = None;
+    let mut current_active_mode: Option<(u32, u32, u32)> = None;
+
+    let flush = |outputs: &mut Vec<nativis_core::platform::OutputInfo>,
+                 name: Option<String>,
+                 is_primary: bool,
+                 pos: (i32, i32),
+                 geom_size: Option<(u32, u32)>,
+                 active_mode: Option<(u32, u32, u32)>| {
+        if let Some(name) = name {
+            if let Some((w, h, mhz)) =
+                active_mode.or_else(|| geom_size.map(|(gw, gh)| (gw, gh, 60000)))
+            {
+                if w > 0 && h > 0 {
+                    outputs.push(nativis_core::platform::OutputInfo {
+                        id: name.clone(),
+                        name,
+                        x: pos.0,
+                        y: pos.1,
+                        width: w,
+                        height: h,
+                        scale_factor: 1.0,
+                        refresh_rate_mhz: mhz,
+                        is_primary,
+                    });
+                }
+            }
+        }
+    };
+
+    for line in raw.lines() {
+        if !line.starts_with(' ') && !line.starts_with('\t') {
+            flush(
+                &mut outputs,
+                current_name.take(),
+                current_primary,
+                current_pos,
+                current_geom_size.take(),
+                current_active_mode.take(),
+            );
+            let parts: Vec<&str> = line.split_whitespace().collect();
+            if parts.len() >= 2 && parts[1] == "connected" {
+                current_name = Some(parts[0].to_string());
+                current_primary = parts.get(2) == Some(&"primary");
+                current_pos = (0, 0);
+                for token in &parts[2..] {
+                    if let Some((wh, rest)) = token.split_once('+') {
+                        if let Some((w_s, h_s)) = wh.split_once('x') {
+                            if let (Ok(w), Ok(h)) = (w_s.parse::<u32>(), h_s.parse::<u32>()) {
+                                current_geom_size = Some((w, h));
+                                if let Some((x_s, y_s)) = rest.split_once('+') {
+                                    if let (Ok(x), Ok(y)) = (x_s.parse::<i32>(), y_s.parse::<i32>())
+                                    {
+                                        current_pos = (x, y);
+                                    }
+                                }
+                                break;
+                            }
+                        }
+                    }
+                }
+            }
+        } else if current_name.is_some() && line.contains('*') {
+            let parts: Vec<&str> = line.split_whitespace().collect();
+            if let Some(res_tok) = parts.first() {
+                if let Some((w_s, h_s)) = res_tok.split_once('x') {
+                    if let (Ok(w), Ok(h)) = (w_s.parse::<u32>(), h_s.parse::<u32>()) {
+                        let mhz = parts[1..]
+                            .iter()
+                            .find(|t| t.contains('*'))
+                            .and_then(|t| t.trim_end_matches(['*', '+']).parse::<f64>().ok())
+                            .map(|hz| (hz * 1000.0).round() as u32)
+                            .filter(|&m| m > 0)
+                            .unwrap_or(60000);
+                        current_active_mode = Some((w, h, mhz));
+                    }
+                }
+            }
+        }
+    }
+    flush(
+        &mut outputs,
+        current_name.take(),
+        current_primary,
+        current_pos,
+        current_geom_size.take(),
+        current_active_mode.take(),
+    );
+
+    if !outputs.is_empty() && !outputs.iter().any(|o| o.is_primary) {
+        outputs[0].is_primary = true;
+    }
+    outputs
 }
 
 fn detect_initial_shm_size() -> usize {
@@ -493,4 +810,63 @@ fn copy_dir_all(src: impl AsRef<Path>, dst: impl AsRef<Path>) -> std::io::Result
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{parse_kscreen_doctor_outputs, parse_xrandr_outputs};
+
+    #[test]
+    fn parses_kscreen_doctor_with_scale_and_multi_monitor() {
+        let sample = "\
+Output: 1 DP-1 uuid-1
+\tenabled
+\tconnected
+\tpriority 1
+\tModes:  1:3840x2160@60.00*!
+\tGeometry: 0,0 1920x1080
+\tScale: 2
+\tRotation: 1
+Output: 2 HDMI-A-1 uuid-2
+\tenabled
+\tconnected
+\tpriority 2
+\tModes:  1:2560x1440@144.00*
+\tGeometry: 1920,0 2560x1440
+\tScale: 1
+\tRotation: 1
+";
+        let outputs = parse_kscreen_doctor_outputs(sample);
+        assert_eq!(outputs.len(), 2);
+        assert_eq!((outputs[0].width, outputs[0].height), (3840, 2160));
+        assert!(outputs[0].is_primary);
+        assert_eq!((outputs[1].width, outputs[1].height), (2560, 1440));
+        assert!(!outputs[1].is_primary);
+    }
+
+    #[test]
+    fn parses_xrandr_multi_monitor_and_ignores_disconnected() {
+        let sample = "\
+Screen 0: minimum 8 x 8, current 6400 x 2160, maximum 32767 x 32767
+DP-1 connected primary 3840x2160+0+0 (normal left inverted right x axis y axis) 600mm x 340mm
+   3840x2160     60.00*+  50.00
+   1920x1080     60.00
+HDMI-1 disconnected (normal left inverted right x axis y axis)
+DP-2 connected 2560x1440+3840+0 (normal left inverted right x axis y axis) 600mm x 340mm
+   2560x1440    143.91*+  60.00
+";
+        let outputs = parse_xrandr_outputs(sample);
+        assert_eq!(outputs.len(), 2);
+        assert_eq!(outputs[0].name, "DP-1");
+        assert_eq!((outputs[0].width, outputs[0].height), (3840, 2160));
+        assert_eq!(outputs[0].refresh_rate_mhz, 60000);
+        assert!(outputs[0].is_primary);
+
+        assert_eq!(outputs[1].name, "DP-2");
+        assert_eq!((outputs[1].width, outputs[1].height), (2560, 1440));
+        assert_eq!(outputs[1].x, 3840);
+        assert!(!outputs[1].is_primary);
+
+        assert!(parse_xrandr_outputs("").is_empty());
+    }
 }

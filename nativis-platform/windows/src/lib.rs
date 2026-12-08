@@ -94,17 +94,10 @@ impl Platform for WindowsPlatform {
     fn outputs(&self) -> Vec<nativis_core::platform::OutputInfo> {
         let monitors = crate::monitor::enumerate_monitors();
         if monitors.is_empty() {
-            return vec![nativis_core::platform::OutputInfo {
-                id: "win-virtual".to_string(),
-                name: "Virtual Desktop".to_string(),
-                x: 0,
-                y: 0,
-                width: 1920,
-                height: 1080,
-                scale_factor: 1.0,
-                refresh_rate_mhz: 60000,
-                is_primary: true,
-            }];
+            info!(
+                "WindowsPlatform::outputs(): no monitors enumerated (unknown bounds != 1920x1080)"
+            );
+            return Vec::new();
         }
 
         monitors
@@ -126,6 +119,10 @@ impl Platform for WindowsPlatform {
                 } else {
                     format!("Display {} ({:?})", idx + 1, m.hmonitor)
                 };
+                info!(
+                    "WindowsPlatform::outputs(): [{}] '{}' {}x{} @ ({}, {}) scale={:.2}",
+                    idx, name, m.width, m.height, m.rect.0, m.rect.1, scale
+                );
                 nativis_core::platform::OutputInfo {
                     id,
                     name,
@@ -139,5 +136,16 @@ impl Platform for WindowsPlatform {
                 }
             })
             .collect()
+    }
+}
+
+#[cfg(all(test, not(windows)))]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn windows_outputs_returns_empty_without_monitors() {
+        let platform = WindowsPlatform::new();
+        assert!(platform.outputs().is_empty());
     }
 }

@@ -49,17 +49,9 @@ impl Platform for WaylandPlatform {
     }
 
     fn outputs(&self) -> Vec<nativis_core::platform::OutputInfo> {
-        vec![nativis_core::platform::OutputInfo {
-            id: "wayland-wl_output-0".to_string(),
-            name: "Wayland Layer Surface".to_string(),
-            x: 0,
-            y: 0,
-            width: 1920,
-            height: 1080,
-            scale_factor: 1.0,
-            refresh_rate_mhz: 60000,
-            is_primary: true,
-        }]
+        // Generic Wayland shell does not yet inspect wl_output modes/physical sizes.
+        // Unknown display size != 1920x1080: return empty so backends do not downscale blindly.
+        Vec::new()
     }
 }
 
@@ -72,5 +64,11 @@ mod tests {
         let mut platform = WaylandPlatform::new();
         // In test environments, bootstrap verifies display check
         let _ = platform.bootstrap(false);
+    }
+
+    #[test]
+    fn test_wayland_outputs_returns_empty_when_unknown() {
+        let platform = WaylandPlatform::new();
+        assert!(platform.outputs().is_empty());
     }
 }
