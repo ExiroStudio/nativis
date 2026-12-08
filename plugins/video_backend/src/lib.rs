@@ -94,6 +94,118 @@ impl DecodePreference {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum DownscalePreference {
+    Off,
+    Auto,
+    Cpu,
+}
+
+impl DownscalePreference {
+    fn from_environment() -> Self {
+        let raw = std::env::var("NATIVIS_VIDEO_DOWNSCALE").unwrap_or_else(|_| "auto".to_owned());
+        Self::parse(&raw)
+    }
+
+    fn parse(raw: &str) -> Self {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "" | "auto" => Self::Auto,
+            "off" | "0" | "false" => Self::Off,
+            "cpu" => Self::Cpu,
+            value => {
+                warn!(
+                    value,
+                    "[NATIVIS VIDEO] unknown NATIVIS_VIDEO_DOWNSCALE value; using auto"
+                );
+                Self::Auto
+            }
+        }
+    }
+
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::Off => "off",
+            Self::Auto => "auto",
+            Self::Cpu => "cpu",
+        }
+    }
+}
+
+fn scale_flags_from_environment() -> ScaleFlags {
+    match std::env::var("NATIVIS_VIDEO_SCALE_FLAGS")
+        .unwrap_or_default()
+        .trim()
+        .to_ascii_lowercase()
+        .as_str()
+    {
+        "" | "area" => ScaleFlags::AREA,
+        "bilinear" => ScaleFlags::BILINEAR,
+        "bicubic" => ScaleFlags::BICUBIC,
+        "fast_bilinear" => ScaleFlags::FAST_BILINEAR,
+        other => {
+            warn!(
+                value = other,
+                "[NATIVIS VIDEO] unknown NATIVIS_VIDEO_SCALE_FLAGS; using AREA"
+            );
+            ScaleFlags::AREA
+        }
+    }
+}
+
+fn parse_target_resolution_str(val: &str) -> Option<(u32, u32)> {
+    let mut parts = val.trim().split(['x', 'X']);
+    let w: u32 = parts.next()?.trim().parse().ok()?;
+    let h: u32 = parts.next()?.trim().parse().ok()?;
+    if parts.next().is_some() || w == 0 || h == 0 {
+        return None;
+    }
+    Some((w, h))
+}
+
+fn resolve_target_monitors(resources: &ResourceManager) -> (Vec<(u32, u32)>, &'static str) {
+    if let Ok(raw) = std::env::var("NATIVIS_TARGET_RESOLUTION") {
+        if !raw.trim().is_empty() {
+            if let Some((w, h)) = parse_target_resolution_str(&raw) {
+                return (vec![(w, h)], "env:NATIVIS_TARGET_RESOLUTION");
+            }
+            warn!(
+                value = %raw,
+                "[NATIVIS VIDEO] invalid NATIVIS_TARGET_RESOLUTION (expected WxH); falling back to display bounds"
+            );
+        }
+    }
+
+    if let Some(bounds) = resources.display_bounds() {
+        let list: Vec<(u32, u32)> = bounds
+            .outputs()
+            .iter()
+            .map(|o| (o.width, o.height))
+            .collect();
+        if !list.is_empty() {
+            return (list, "DisplayBoundsResource");
+        }
+    }
+
+    (Vec::new(), "unknown")
+}
+
+fn should_enable_cpu_downscale(
+    pref: DownscalePreference,
+    hw_device: Option<&str>,
+    is_nv12_source: bool,
+) -> bool {
+    match pref {
+        DownscalePreference::Off => false,
+        DownscalePreference::Cpu => true,
+        // F4 gate: HW-decoded 8-bit NV12 readback already transfers NV12 directly;
+        // running CPU swscale on top adds >+0.5pp system CPU (4K30 VAAPI) and drops 4K60
+        // below real-time, so `auto` leaves HW NV12 unscaled on CPU (opt-in via `cpu`).
+        // Non-NV12 sources (e.g. SW YUV420P or HW P010LE) already execute swscale to emit NV12,
+        // so single-pass downscale saves RAM without an extra scaler pass.
+        DownscalePreference::Auto => hw_device.is_none() || !is_nv12_source,
+    }
+}
+
 struct HardwareDecodeState {
     device: *mut ffi::AVBufferRef,
     pixel_format: ffi::AVPixelFormat,
@@ -1011,8 +1123,16 @@ fn decoder_thread(
         let mut raw = ffmpeg::util::frame::video::Video::empty();
         let mut transferred = ffmpeg::util::frame::video::Video::empty();
         let mut nv12 = ffmpeg::util::frame::video::Video::empty();
-        let mut scaler: Option<(Pixel, u32, u32, Scaler)> = None;
+        let mut scaler: Option<(Pixel, u32, u32, u32, u32, ScaleFlags, Scaler)> = None;
         let mut restart_with_software = false;
+
+        let downscale_pref = DownscalePreference::from_environment();
+        let scale_flags = scale_flags_from_environment();
+        let (monitor_bounds, bounds_source) = resolve_target_monitors(&resources);
+        let mut last_decision_src: Option<(u32, u32, bool)> = None;
+        let mut cached_decision: Option<scale::TargetSizeDecision> = None;
+        #[cfg_attr(not(target_os = "windows"), allow(unused_mut))]
+        let mut logged_zero_copy_downscale = false;
 
         // 4-slot pre-allocated planar buffer pool (4 concurrent frames: last_handle + cached_frame + bounded(1) + decoder)
         struct PlanarSlot {
@@ -1055,6 +1175,14 @@ fn decoder_thread(
                         {
                             let current_gpu = resources.gpu_device();
                             if current_gpu.map_or(0, |g| g.generation) == state.generation {
+                                if !logged_zero_copy_downscale {
+                                    info!(
+                                        "[NATIVIS VIDEO] no downscale (d3d11va+zero_copy bypasses CPU readback/swscale, source={}x{})",
+                                        raw.width(),
+                                        raw.height()
+                                    );
+                                    logged_zero_copy_downscale = true;
+                                }
                                 let cloned_frame = unsafe { ffi::av_frame_clone(raw.as_ptr()) };
                                 if !cloned_frame.is_null() {
                                     struct AvFrameKeeper(*mut ffi::AVFrame);
@@ -1110,8 +1238,8 @@ fn decoder_thread(
                                             hardware.as_ref().map(|s| s.device_name),
                                         );
                                         info!(
-                                        "[NATIVIS DECODE] mode={} decode_fps={:.1} zero_copy_frames={} readback_frames={} avg_decode_us={}µs avg_transfer_us={}µs avg_scale_us={}µs avg_copy_us={}µs pool_hits={} pool_misses={}",
-                                        active_mode, fps, window_zero_copy_frames, window_readback_frames, avg_dec, avg_xfer, avg_scl, avg_copy, pool_hits, pool_misses
+                                        "[NATIVIS DECODE] mode={} target={}x{} downscale=off(zero_copy) decode_fps={:.1} zero_copy_frames={} readback_frames={} avg_decode_us={}µs avg_transfer_us={}µs avg_scale_us={}µs avg_copy_us={}µs pool_hits={} pool_misses={}",
+                                        active_mode, raw.width(), raw.height(), fps, window_zero_copy_frames, window_readback_frames, avg_dec, avg_xfer, avg_scl, avg_copy, pool_hits, pool_misses
                                     );
                                         decode_count = 0;
                                         total_decode_us = 0;
@@ -1147,6 +1275,7 @@ fn decoder_thread(
                             }
                         }
                     }
+                    let _ = logged_zero_copy_downscale;
 
                     let source = if let Some(state) = hardware.as_ref() {
                         if raw.format() == Pixel::from(state.pixel_format) {
@@ -1184,8 +1313,89 @@ fn decoder_thread(
                         continue;
                     }
 
+                    let is_nv12_source = source_format == Pixel::NV12;
+                    let cpu_downscale_allowed = should_enable_cpu_downscale(
+                        downscale_pref,
+                        hardware.as_ref().map(|s| s.device_name),
+                        is_nv12_source,
+                    );
+
+                    let decision = if last_decision_src
+                        == Some((source_width, source_height, cpu_downscale_allowed))
+                    {
+                        cached_decision.unwrap()
+                    } else {
+                        let d = if cpu_downscale_allowed {
+                            scale::compute_target_size(
+                                source_width,
+                                source_height,
+                                &monitor_bounds,
+                                scale::TargetSizeMode::Cover,
+                            )
+                        } else {
+                            scale::TargetSizeDecision {
+                                width: source_width,
+                                height: source_height,
+                                should_downscale: false,
+                                reason: scale::DownscaleDecisionReason::SourceFitsDisplay,
+                            }
+                        };
+                        if d.should_downscale {
+                            info!(
+                                "[NATIVIS VIDEO] downscale: source {}x{} -> target {}x{} (reason={:?}, bounds={}, mode={}, downscale={}, flags={:?})",
+                                source_width,
+                                source_height,
+                                d.width,
+                                d.height,
+                                d.reason,
+                                bounds_source,
+                                decoder_mode,
+                                downscale_pref.as_str(),
+                                scale_flags
+                            );
+                        } else {
+                            let reason_label = if downscale_pref == DownscalePreference::Off {
+                                "NATIVIS_VIDEO_DOWNSCALE=off"
+                            } else if !cpu_downscale_allowed {
+                                "auto gate disabled CPU downscale on this path (opt-in via NATIVIS_VIDEO_DOWNSCALE=cpu)"
+                            } else {
+                                match d.reason {
+                                    scale::DownscaleDecisionReason::UnknownDisplayBounds => {
+                                        "unknown display bounds"
+                                    }
+                                    scale::DownscaleDecisionReason::SourceFitsDisplay => {
+                                        "source fits display (no upscale)"
+                                    }
+                                    scale::DownscaleDecisionReason::BelowSavingsThreshold => {
+                                        "target >= 81% of source pixels (below threshold)"
+                                    }
+                                    scale::DownscaleDecisionReason::InvalidSourceDimensions => {
+                                        "invalid source dimensions"
+                                    }
+                                    scale::DownscaleDecisionReason::Downscaled => "downscaled",
+                                }
+                            };
+                            info!(
+                                "[NATIVIS VIDEO] no downscale ({}, source={}x{}, mode={}, downscale={})",
+                                reason_label,
+                                source_width,
+                                source_height,
+                                decoder_mode,
+                                downscale_pref.as_str()
+                            );
+                        }
+                        last_decision_src =
+                            Some((source_width, source_height, cpu_downscale_allowed));
+                        cached_decision = Some(d);
+                        d
+                    };
+
+                    let out_width = decision.width;
+                    let out_height = decision.height;
+                    let needs_swscale = source_format != Pixel::NV12 || decision.should_downscale;
+
                     let mut scale_done = t_transfer_done;
-                    let (y_stride, uv_stride, y_src, uv_src) = if source_format == Pixel::NV12 {
+                    let (y_stride, uv_stride, y_src, uv_src) = if !needs_swscale {
                         (
                             source.stride(0) as u32,
                             source.stride(1) as u32,
@@ -1194,14 +1404,22 @@ fn decoder_thread(
                         )
                     } else {
                         let needs_scaler =
-                            scaler.as_ref().is_none_or(|(format, width, height, _)| {
-                                *format != source_format
-                                    || *width != source_width
-                                    || *height != source_height
-                            });
+                            scaler
+                                .as_ref()
+                                .is_none_or(|(format, sw, sh, dw, dh, flags, _)| {
+                                    *format != source_format
+                                        || *sw != source_width
+                                        || *sh != source_height
+                                        || *dw != out_width
+                                        || *dh != out_height
+                                        || *flags != scale_flags
+                                });
                         if needs_scaler {
-                            if !logged_non_nv12 {
-                                info!("[NATIVIS DECODE] Source format {:?} is 10-bit / non-NV12; converting via CPU swscale", source_format);
+                            if source_format != Pixel::NV12 && !logged_non_nv12 {
+                                info!(
+                                    "[NATIVIS DECODE] Source format {:?} is 10-bit / non-NV12; converting via CPU swscale to {}x{} NV12",
+                                    source_format, out_width, out_height
+                                );
                                 logged_non_nv12 = true;
                             }
                             let Ok(next_scaler) = Scaler::get(
@@ -1209,30 +1427,39 @@ fn decoder_thread(
                                 source_width,
                                 source_height,
                                 Pixel::NV12,
-                                source_width,
-                                source_height,
-                                ScaleFlags::BILINEAR,
+                                out_width,
+                                out_height,
+                                scale_flags,
                             ) else {
                                 warn!(
                                     ?source_format,
+                                    src = %format!("{}x{}", source_width, source_height),
+                                    dst = %format!("{}x{}", out_width, out_height),
                                     "[NATIVIS DECODE] scaler setup failed; dropping frame"
                                 );
                                 continue;
                             };
-                            scaler =
-                                Some((source_format, source_width, source_height, next_scaler));
+                            scaler = Some((
+                                source_format,
+                                source_width,
+                                source_height,
+                                out_width,
+                                out_height,
+                                scale_flags,
+                                next_scaler,
+                            ));
                         }
                         if nv12.format() != Pixel::NV12
-                            || nv12.width() != source_width
-                            || nv12.height() != source_height
+                            || nv12.width() != out_width
+                            || nv12.height() != out_height
                         {
                             nv12 = ffmpeg::util::frame::video::Video::new(
                                 Pixel::NV12,
-                                source_width,
-                                source_height,
+                                out_width,
+                                out_height,
                             );
                         }
-                        if scaler.as_mut().unwrap().3.run(source, &mut nv12).is_err() {
+                        if scaler.as_mut().unwrap().6.run(source, &mut nv12).is_err() {
                             continue;
                         }
                         scale_done = Instant::now();
@@ -1246,22 +1473,7 @@ fn decoder_thread(
 
                     // Readback Architecture & Memory Model:
                     // - Copy #1: GPU VRAM -> host memory via av_hwframe_transfer_data.
-                    // - Copy #2: FFmpeg AVFrame buffers -> 3-slot pre-allocated planar buffer pool (copy_from_slice).
-                    //   NOTE (R6b): The earlier comment claiming this copy "cannot be avoided without
-                    //   exposing AVBufferRef/AVFrame across the plugin ABI (D3)" was INCORRECT. It is
-                    //   possible to wrap a pool slot with av_buffer_create and pass it as the dst->buf[0]
-                    //   to av_hwframe_transfer_data, letting the driver write directly into the pool —
-                    //   all within this plugin, no FFmpeg types cross the ABI. That would eliminate Copy #2.
-                    //   The current copy_from_slice approach is kept for simplicity and because
-                    //   av_hwframe_transfer_data layout guarantees vary by driver (planar vs semi-planar
-                    //   strides differ across VAAPI drivers). The copy also allows pool slots to use a
-                    //   canonical stride (width, no padding), which the sink and consumer both expect.
-                    //   If profiling shows Copy #2 is a bottleneck, revisit with av_buffer_create wrapping.
-                    // - Pool Hit Guarantees: At most 1 frame is held by VideoBackend::last_handle,
-                    //   1 frame in cached_frame (lookahead), 1 frame in crossbeam bounded(1) channel,
-                    //   and 1 frame being populated by decoder = 4 concurrent frames.
-                    //   With 4 slots in the ring, slot recycling observes strong_count == 1 after warmup,
-                    //   eliminating steady-state pool_misses (which were 300/300 with 3 slots).
+                    // - Copy #2: FFmpeg AVFrame buffers -> 4-slot pre-allocated planar buffer pool (copy_from_slice).
                     // - Copy #3: Host memory -> GPU staging/texture in sink via D3D11_MAP_WRITE_DISCARD.
                     let (y_plane, uv_plane) = {
                         let slot = &mut pool[pool_idx];
@@ -1308,11 +1520,11 @@ fn decoder_thread(
 
                     // PENTING: stride SEBENARNYA dari FFmpeg, bukan diasumsikan width*N.
                     // FFmpeg sering align ke 32 byte untuk SIMD, jadi stride >= width.
-                    let chroma_h = source_height.div_ceil(2);
+                    let chroma_h = out_height.div_ceil(2);
 
                     let df = DecodedFrame {
-                        width: source_width,
-                        height: source_height,
+                        width: out_width,
+                        height: out_height,
                         pts: raw_pts,
                         time_base_num: tb.numerator(),
                         time_base_den: tb.denominator(),
@@ -1343,9 +1555,14 @@ fn decoder_thread(
                             window_readback_frames,
                             hardware.as_ref().map(|s| s.device_name),
                         );
+                        let downscale_state = if decision.should_downscale {
+                            downscale_pref.as_str()
+                        } else {
+                            "none"
+                        };
                         info!(
-                        "[NATIVIS DECODE] mode={} decode_fps={:.1} zero_copy_frames={} readback_frames={} avg_decode_us={}µs avg_transfer_us={}µs avg_scale_us={}µs avg_copy_us={}µs (scale_pct={:.0}%) pool_hits={} pool_misses={}",
-                        active_mode, fps, window_zero_copy_frames, window_readback_frames, avg_dec, avg_xfer, avg_scl, avg_copy,
+                        "[NATIVIS DECODE] mode={} target={}x{} downscale={} decode_fps={:.1} zero_copy_frames={} readback_frames={} avg_decode_us={}µs avg_transfer_us={}µs avg_scale_us={}µs avg_copy_us={}µs (scale_pct={:.0}%) pool_hits={} pool_misses={}",
+                        active_mode, out_width, out_height, downscale_state, fps, window_zero_copy_frames, window_readback_frames, avg_dec, avg_xfer, avg_scl, avg_copy,
                         (avg_scl as f64 / (avg_dec + avg_xfer + avg_scl + avg_copy).max(1) as f64) * 100.0,
                         pool_hits, pool_misses,
                     );
@@ -1517,5 +1734,125 @@ mod tests {
 
             ffi::av_frame_free(&mut mock_frame);
         }
+    }
+
+    #[test]
+    fn test_downscale_preference_and_resolution_parsing() {
+        assert_eq!(DownscalePreference::parse("off"), DownscalePreference::Off);
+        assert_eq!(DownscalePreference::parse("OFF"), DownscalePreference::Off);
+        assert_eq!(DownscalePreference::parse("0"), DownscalePreference::Off);
+        assert_eq!(
+            DownscalePreference::parse("false"),
+            DownscalePreference::Off
+        );
+        assert_eq!(
+            DownscalePreference::parse("auto"),
+            DownscalePreference::Auto
+        );
+        assert_eq!(DownscalePreference::parse("cpu"), DownscalePreference::Cpu);
+        assert_eq!(
+            DownscalePreference::parse("unknown_val"),
+            DownscalePreference::Auto
+        );
+
+        assert_eq!(parse_target_resolution_str("1920x1080"), Some((1920, 1080)));
+        assert_eq!(
+            parse_target_resolution_str(" 2560X1440 "),
+            Some((2560, 1440))
+        );
+        assert_eq!(parse_target_resolution_str("0x1080"), None);
+        assert_eq!(parse_target_resolution_str("1920x1080x60"), None);
+        assert_eq!(parse_target_resolution_str("bad"), None);
+
+        // F4 CPU gate: Auto enables CPU downscale on SW decode and mandatory-swscale
+        // non-NV12 paths, and skips HW-decoded 8-bit NV12 readback (opt-in via `cpu`).
+        assert!(!should_enable_cpu_downscale(
+            DownscalePreference::Off,
+            None,
+            false
+        ));
+        assert!(should_enable_cpu_downscale(
+            DownscalePreference::Auto,
+            None,
+            false
+        ));
+        assert!(should_enable_cpu_downscale(
+            DownscalePreference::Auto,
+            None,
+            true
+        ));
+        assert!(should_enable_cpu_downscale(
+            DownscalePreference::Auto,
+            Some("vaapi"),
+            false
+        ));
+        assert!(!should_enable_cpu_downscale(
+            DownscalePreference::Auto,
+            Some("vaapi"),
+            true
+        ));
+        assert!(should_enable_cpu_downscale(
+            DownscalePreference::Cpu,
+            Some("vaapi"),
+            true
+        ));
+    }
+
+    #[test]
+    fn test_resolve_target_monitors_uses_display_bounds_or_unknown() {
+        let rm = ResourceManager::new();
+        // Only assert ResourceManager behavior when NATIVIS_TARGET_RESOLUTION is unset in test env
+        if std::env::var_os("NATIVIS_TARGET_RESOLUTION").is_none() {
+            let (unknown, src_label) = resolve_target_monitors(&rm);
+            assert!(unknown.is_empty());
+            assert_eq!(src_label, "unknown");
+
+            let bounds =
+                nativis_core::DisplayBoundsResource::from_outputs(&[(1920, 1080), (2560, 1440)])
+                    .unwrap();
+            rm.set_display_bounds(bounds);
+            let (monitors, src_label2) = resolve_target_monitors(&rm);
+            assert_eq!(monitors, vec![(1920, 1080), (2560, 1440)]);
+            assert_eq!(src_label2, "DisplayBoundsResource");
+        }
+    }
+
+    #[test]
+    fn test_swscale_nv12_downscale_padded_stride_invariants() {
+        ffmpeg::init().expect("ffmpeg init");
+        // Ultrawide 4096x1716 on 1920x1080 -> 2578x1080 (non-32-aligned width!)
+        let decision =
+            scale::compute_target_size(4096, 1716, &[(1920, 1080)], scale::TargetSizeMode::Cover);
+        assert!(decision.should_downscale);
+        assert_eq!((decision.width, decision.height), (2578, 1080));
+
+        let mut src = ffmpeg::util::frame::video::Video::new(Pixel::NV12, 4096, 1716);
+        src.data_mut(0).fill(128);
+        src.data_mut(1).fill(128);
+
+        let mut dst =
+            ffmpeg::util::frame::video::Video::new(Pixel::NV12, decision.width, decision.height);
+        let mut scaler = Scaler::get(
+            Pixel::NV12,
+            4096,
+            1716,
+            Pixel::NV12,
+            decision.width,
+            decision.height,
+            ScaleFlags::BILINEAR,
+        )
+        .expect("NV12->NV12 scaler");
+        scaler.run(&src, &mut dst).expect("swscale run");
+
+        let y_stride = dst.stride(0) as u32;
+        let uv_stride = dst.stride(1) as u32;
+        assert!(y_stride >= decision.width);
+        assert!(uv_stride >= decision.width);
+        assert_eq!(uv_stride % 2, 0);
+        assert_eq!(dst.data(0).len(), (y_stride * decision.height) as usize);
+        assert_eq!(
+            dst.data(1).len(),
+            (uv_stride * decision.height.div_ceil(2)) as usize
+        );
     }
 }
