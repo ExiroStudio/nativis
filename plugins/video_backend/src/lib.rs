@@ -37,6 +37,7 @@
 //! Dropping VideoBackend drops the Receiver, which signals the decoder thread to exit.
 
 mod frame;
+pub mod scale;
 
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
