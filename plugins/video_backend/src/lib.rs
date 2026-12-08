@@ -209,6 +209,38 @@ fn should_enable_cpu_downscale(
     }
 }
 
+fn no_downscale_reason_label(
+    downscale_pref: DownscalePreference,
+    cpu_downscale_allowed: bool,
+    raw_decision: scale::TargetSizeDecision,
+    vaapi_scale_failed: bool,
+) -> &'static str {
+    if downscale_pref == DownscalePreference::Off {
+        return "NATIVIS_VIDEO_DOWNSCALE=off";
+    }
+    match raw_decision.reason {
+        scale::DownscaleDecisionReason::UnknownDisplayBounds => "unknown display bounds",
+        scale::DownscaleDecisionReason::SourceFitsDisplay => "source fits display (no upscale)",
+        scale::DownscaleDecisionReason::BelowSavingsThreshold => {
+            "target >= 81% of source pixels (below threshold)"
+        }
+        scale::DownscaleDecisionReason::InvalidSourceDimensions => "invalid source dimensions",
+        scale::DownscaleDecisionReason::Downscaled => {
+            if downscale_pref == DownscalePreference::Gpu {
+                if vaapi_scale_failed {
+                    "GPU scale_vaapi failed; using unscaled readback"
+                } else {
+                    "GPU scale_vaapi unavailable on this decode path"
+                }
+            } else if !cpu_downscale_allowed {
+                "auto gate disabled CPU downscale on this path (opt-in via NATIVIS_VIDEO_DOWNSCALE=cpu)"
+            } else {
+                "downscale skipped"
+            }
+        }
+    }
+}
+
 struct VaapiScaleGraph {
     graph: *mut ffi::AVFilterGraph,
     src_ctx: *mut ffi::AVFilterContext,
@@ -218,9 +250,12 @@ struct VaapiScaleGraph {
     dst_w: u32,
     dst_h: u32,
     hw_frames_ctx_ptr: usize,
+    color_space: ffi::AVColorSpace,
+    color_range: ffi::AVColorRange,
 }
 
 impl VaapiScaleGraph {
+    #[allow(clippy::too_many_arguments)]
     unsafe fn new(
         hw_frames_ctx: *mut ffi::AVBufferRef,
         pix_fmt: ffi::AVPixelFormat,
@@ -229,6 +264,9 @@ impl VaapiScaleGraph {
         dst_w: u32,
         dst_h: u32,
         tb: ffmpeg::Rational,
+        sar: ffi::AVRational,
+        color_space: ffi::AVColorSpace,
+        color_range: ffi::AVColorRange,
     ) -> std::result::Result<Self, String> {
         let mut graph = ffi::avfilter_graph_alloc();
         if graph.is_null() {
@@ -272,6 +310,11 @@ impl VaapiScaleGraph {
                 1000
             },
         };
+        if sar.num > 0 && sar.den > 0 {
+            (*par).sample_aspect_ratio = sar;
+        }
+        (*par).color_space = color_space;
+        (*par).color_range = color_range;
         (*par).hw_frames_ctx = hw_frames_ctx;
         let ret = ffi::av_buffersrc_parameters_set(src_ctx, par);
         ffi::av_free(par as *mut std::ffi::c_void);
@@ -340,9 +383,12 @@ impl VaapiScaleGraph {
             dst_w,
             dst_h,
             hw_frames_ctx_ptr: (*hw_frames_ctx).data as usize,
+            color_space,
+            color_range,
         })
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn matches(
         &self,
         src_w: u32,
@@ -350,12 +396,16 @@ impl VaapiScaleGraph {
         dst_w: u32,
         dst_h: u32,
         hw_frames_ctx_ptr: usize,
+        color_space: ffi::AVColorSpace,
+        color_range: ffi::AVColorRange,
     ) -> bool {
         self.src_w == src_w
             && self.src_h == src_h
             && self.dst_w == dst_w
             && self.dst_h == dst_h
             && self.hw_frames_ctx_ptr == hw_frames_ctx_ptr
+            && self.color_space == color_space
+            && self.color_range == color_range
     }
 
     unsafe fn scale(
@@ -1461,6 +1511,7 @@ fn decoder_thread(
                     let _ = logged_zero_copy_downscale;
 
                     let mut gpu_downscaled = false;
+                    let mut t_gpu_scale_done = t_decode_done;
                     let source = if let Some(state) = hardware.as_ref() {
                         if raw.format() == Pixel::from(state.pixel_format) {
                             if downscale_pref == DownscalePreference::Gpu
@@ -1475,6 +1526,9 @@ fn decoder_thread(
                                 } else {
                                     unsafe { (*hw_frames_ctx).data as usize }
                                 };
+                                let frame_sar = unsafe { (*raw.as_ptr()).sample_aspect_ratio };
+                                let frame_csp = unsafe { (*raw.as_ptr()).colorspace };
+                                let frame_range = unsafe { (*raw.as_ptr()).color_range };
                                 let gpu_decision = scale::compute_target_size(
                                     raw_w,
                                     raw_h,
@@ -1489,6 +1543,8 @@ fn decoder_thread(
                                             gpu_decision.width,
                                             gpu_decision.height,
                                             hw_frames_data,
+                                            frame_csp,
+                                            frame_range,
                                         )
                                     });
                                     if needs_new {
@@ -1501,6 +1557,9 @@ fn decoder_thread(
                                                 gpu_decision.width,
                                                 gpu_decision.height,
                                                 tb,
+                                                frame_sar,
+                                                frame_csp,
+                                                frame_range,
                                             )
                                         } {
                                             Ok(g) => {
@@ -1540,6 +1599,7 @@ fn decoder_thread(
                                             }
                                         }
                                     }
+                                    t_gpu_scale_done = Instant::now();
                                 }
                             }
 
@@ -1601,19 +1661,20 @@ fn decoder_thread(
                     {
                         cached_decision.unwrap()
                     } else {
+                        let raw_decision = scale::compute_target_size(
+                            source_width,
+                            source_height,
+                            &monitor_bounds,
+                            scale::TargetSizeMode::Cover,
+                        );
                         let d = if cpu_downscale_allowed {
-                            scale::compute_target_size(
-                                source_width,
-                                source_height,
-                                &monitor_bounds,
-                                scale::TargetSizeMode::Cover,
-                            )
+                            raw_decision
                         } else {
                             scale::TargetSizeDecision {
                                 width: source_width,
                                 height: source_height,
                                 should_downscale: false,
-                                reason: scale::DownscaleDecisionReason::SourceFitsDisplay,
+                                reason: raw_decision.reason,
                             }
                         };
                         if d.should_downscale {
@@ -1630,29 +1691,12 @@ fn decoder_thread(
                                 scale_flags
                             );
                         } else {
-                            let reason_label = if downscale_pref == DownscalePreference::Off {
-                                "NATIVIS_VIDEO_DOWNSCALE=off"
-                            } else if downscale_pref == DownscalePreference::Gpu {
-                                "GPU scale_vaapi skipped or unavailable"
-                            } else if !cpu_downscale_allowed {
-                                "auto gate disabled CPU downscale on this path (opt-in via NATIVIS_VIDEO_DOWNSCALE=cpu)"
-                            } else {
-                                match d.reason {
-                                    scale::DownscaleDecisionReason::UnknownDisplayBounds => {
-                                        "unknown display bounds"
-                                    }
-                                    scale::DownscaleDecisionReason::SourceFitsDisplay => {
-                                        "source fits display (no upscale)"
-                                    }
-                                    scale::DownscaleDecisionReason::BelowSavingsThreshold => {
-                                        "target >= 81% of source pixels (below threshold)"
-                                    }
-                                    scale::DownscaleDecisionReason::InvalidSourceDimensions => {
-                                        "invalid source dimensions"
-                                    }
-                                    scale::DownscaleDecisionReason::Downscaled => "downscaled",
-                                }
-                            };
+                            let reason_label = no_downscale_reason_label(
+                                downscale_pref,
+                                cpu_downscale_allowed,
+                                raw_decision,
+                                vaapi_scale_failed,
+                            );
                             info!(
                                 "[NATIVIS VIDEO] no downscale ({}, source={}x{}, mode={}, downscale={})",
                                 reason_label,
@@ -1791,9 +1835,12 @@ fn decoder_thread(
                     let copy_done = Instant::now();
 
                     let decode_us = t_decode_done.duration_since(t0).as_micros() as u64;
+                    let gpu_scale_us =
+                        t_gpu_scale_done.duration_since(t_decode_done).as_micros() as u64;
                     let transfer_us =
-                        t_transfer_done.duration_since(t_decode_done).as_micros() as u64;
-                    let scale_us = scale_done.duration_since(t_transfer_done).as_micros() as u64;
+                        t_transfer_done.duration_since(t_gpu_scale_done).as_micros() as u64;
+                    let scale_us = gpu_scale_us
+                        + scale_done.duration_since(t_transfer_done).as_micros() as u64;
                     let copy_us = copy_done.duration_since(scale_done).as_micros() as u64;
 
                     // PENTING: stride SEBENARNYA dari FFmpeg, bukan diasumsikan width*N.
@@ -2139,6 +2186,45 @@ mod tests {
         assert_eq!(
             dst.data(1).len(),
             (uv_stride * decision.height.div_ceil(2)) as usize
+        );
+    }
+
+    #[test]
+    fn test_no_downscale_reason_label_distinguishes_unknown_fits_and_gates() {
+        let unknown = scale::compute_target_size(3840, 2160, &[], scale::TargetSizeMode::Cover);
+        assert_eq!(
+            no_downscale_reason_label(DownscalePreference::Auto, false, unknown, false),
+            "unknown display bounds"
+        );
+        assert_eq!(
+            no_downscale_reason_label(DownscalePreference::Gpu, false, unknown, false),
+            "unknown display bounds"
+        );
+
+        let fits =
+            scale::compute_target_size(1920, 1080, &[(1920, 1080)], scale::TargetSizeMode::Cover);
+        assert_eq!(
+            no_downscale_reason_label(DownscalePreference::Gpu, false, fits, false),
+            "source fits display (no upscale)"
+        );
+        assert_eq!(
+            no_downscale_reason_label(DownscalePreference::Auto, false, fits, false),
+            "source fits display (no upscale)"
+        );
+
+        let would_scale =
+            scale::compute_target_size(3840, 2160, &[(1920, 1080)], scale::TargetSizeMode::Cover);
+        assert!(
+            no_downscale_reason_label(DownscalePreference::Auto, false, would_scale, false)
+                .contains("auto gate disabled CPU downscale")
+        );
+        assert!(
+            no_downscale_reason_label(DownscalePreference::Gpu, false, would_scale, true)
+                .contains("GPU scale_vaapi failed")
+        );
+        assert_eq!(
+            no_downscale_reason_label(DownscalePreference::Off, false, would_scale, false),
+            "NATIVIS_VIDEO_DOWNSCALE=off"
         );
     }
 }

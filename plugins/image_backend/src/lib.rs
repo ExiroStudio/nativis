@@ -121,6 +121,12 @@ impl MediaBackend for ImageBackend {
                 );
                 dynamic_img.resize_exact(target_w, target_h, image::imageops::FilterType::Triangle)
             } else {
+                if monitors.is_empty() {
+                    info!(
+                        "ImageBackend: no downscale (unknown display bounds, source={}x{})",
+                        src_w, src_h
+                    );
+                }
                 dynamic_img
             };
 
