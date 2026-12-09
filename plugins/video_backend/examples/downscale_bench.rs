@@ -378,6 +378,8 @@ fn main() {
         std::env::set_var("NATIVIS_METRICS_INTERVAL", "60");
     }
 
+    nativis_core::frame_trace::init_from_env();
+
     let resources = ResourceManager::new();
     if let Some((tw, th)) = args.target {
         if let Some(bounds) = DisplayBoundsResource::from_outputs(&[(tw, th)]) {
@@ -453,6 +455,7 @@ fn main() {
 
     let _ = cmd_tx.send(RuntimeCommand::Stop);
     let _ = runtime_handle.join();
+    nativis_core::frame_trace::flush_and_shutdown();
 
     let clk_tck = unsafe { libc::sysconf(libc::_SC_CLK_TCK) }.max(1) as f64;
     let delta_ticks = cpu_end.0.saturating_sub(cpu_start.0) + cpu_end.1.saturating_sub(cpu_start.1);

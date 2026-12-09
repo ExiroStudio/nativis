@@ -963,6 +963,8 @@ impl MediaBackend for VideoBackend {
         self.stop_signal = Some(Arc::clone(&stop));
         self.window_start = Instant::now();
 
+        nativis_core::frame_trace::init_from_env();
+
         let res_clone = resources.clone();
         std::thread::Builder::new()
             .name(format!("nativis-decode:{}", path_str))
@@ -1028,7 +1030,12 @@ impl MediaBackend for VideoBackend {
             self.last_pts = frame_pts;
 
             if frame_pts <= current_pts {
-                selected = Some(f);
+                if let Some(prev) = selected.replace(f) {
+                    if let Some(mut trace) = prev.trace_info {
+                        trace.resource_id = None;
+                        nativis_core::frame_trace::record_decode(trace);
+                    }
+                }
             } else {
                 // Frame is in the future. Keep it for later.
                 self.cached_frame = Some(f);
@@ -1049,7 +1056,7 @@ impl MediaBackend for VideoBackend {
 
         self.pending = None;
 
-        if let Some(df) = selected {
+        if let Some(mut df) = selected {
             // Free the PlanarBuffer from the previous tick.
             if let Some(old) = self.last_handle.take() {
                 resources.free(old);
@@ -1092,6 +1099,10 @@ impl MediaBackend for VideoBackend {
                 resources.register(Box::new(buf))
             };
             self.last_handle = Some(handle);
+            if let Some(mut trace) = df.trace_info.take() {
+                trace.resource_id = Some(handle.0);
+                nativis_core::frame_trace::record_decode(trace);
+            }
 
             self.pending = Some(Frame::new(handle, width, height, pts, true));
 
@@ -1176,6 +1187,128 @@ pub fn determine_decode_mode(
     } else {
         "software"
     }
+}
+
+#[derive(Clone, Copy, Default)]
+struct TraceHwPoolInfo {
+    slice_bytes: Option<u64>,
+    pool_bytes: Option<u64>,
+}
+
+unsafe fn emit_stream_trace_metadata(
+    raw: &ffmpeg::util::frame::video::Video,
+    decode_mode: &str,
+    target_w: u32,
+    target_h: u32,
+) -> TraceHwPoolInfo {
+    let avutil_ver = ffmpeg_next::util::version();
+    let avutil_str = format!(
+        "{}.{}.{}",
+        (avutil_ver >> 16) & 0xff,
+        (avutil_ver >> 8) & 0xff,
+        avutil_ver & 0xff
+    );
+    let pix_fmt_name = format!("{:?}", raw.format());
+
+    let hw_frames_ctx = (*raw.as_ptr()).hw_frames_ctx;
+    let mut info_out = TraceHwPoolInfo::default();
+    if !hw_frames_ctx.is_null() && !(*hw_frames_ctx).data.is_null() {
+        let fc = (*hw_frames_ctx).data as *const ffi::AVHWFramesContext;
+        let init_pool = (*fc).initial_pool_size;
+        let pw = (*fc).width.max(0) as u64;
+        let ph = (*fc).height.max(0) as u64;
+        let sw_fmt = (*fc).sw_format;
+        let sw_slice = match sw_fmt {
+            ffi::AVPixelFormat::AV_PIX_FMT_NV12 | ffi::AVPixelFormat::AV_PIX_FMT_YUV420P => {
+                Some((pw * ph * 3) / 2)
+            }
+            ffi::AVPixelFormat::AV_PIX_FMT_P010LE => Some(pw * ph * 3),
+            _ => None,
+        };
+        if let Some(sb) = sw_slice {
+            info_out.slice_bytes = Some(sb);
+            if init_pool > 0 {
+                info_out.pool_bytes = Some(sb * init_pool as u64);
+            }
+        }
+        nativis_core::frame_trace::record_comment(format!(
+            "stream_meta decode_mode={} src={}x{} target={}x{} pix_fmt={} hw_pool_initial_size={} hw_pool_w={} hw_pool_h={} hw_pool_sw_format={:?} ffmpeg_avutil={}",
+            decode_mode,
+            raw.width(),
+            raw.height(),
+            target_w,
+            target_h,
+            pix_fmt_name,
+            init_pool,
+            pw,
+            ph,
+            sw_fmt,
+            avutil_str
+        ));
+    } else {
+        nativis_core::frame_trace::record_comment(format!(
+            "stream_meta decode_mode={} src={}x{} target={}x{} pix_fmt={} hw_pool_initial_size= hw_pool_w= hw_pool_h= hw_pool_sw_format= ffmpeg_avutil={}",
+            decode_mode,
+            raw.width(),
+            raw.height(),
+            target_w,
+            target_h,
+            pix_fmt_name,
+            avutil_str
+        ));
+    }
+
+    #[cfg(target_os = "windows")]
+    if raw.format() == Pixel::from(ffi::AVPixelFormat::AV_PIX_FMT_D3D11) {
+        use windows::Win32::Graphics::Direct3D11::{ID3D11Texture2D, D3D11_TEXTURE2D_DESC};
+        let tex_ptr = (*raw.as_ptr()).data[0] as usize;
+        if tex_ptr != 0 {
+            let tex_ref: &ID3D11Texture2D = std::mem::transmute(&tex_ptr);
+            let mut desc = D3D11_TEXTURE2D_DESC::default();
+            tex_ref.GetDesc(&mut desc);
+            let slice_bytes = match desc.Format.0 {
+                103 | 106 => Some((u64::from(desc.Width) * u64::from(desc.Height) * 3) / 2),
+                104 | 105 => Some(u64::from(desc.Width) * u64::from(desc.Height) * 3),
+                _ => None,
+            };
+            if let Some(sb) = slice_bytes {
+                info_out.slice_bytes = Some(sb);
+                info_out.pool_bytes = Some(sb * u64::from(desc.ArraySize));
+            }
+            nativis_core::frame_trace::record_comment(format!(
+                "d3d11_decoder_tex width={} height={} format={} array_size={} bind_flags=0x{:x} usage={}",
+                desc.Width,
+                desc.Height,
+                desc.Format.0,
+                desc.ArraySize,
+                desc.BindFlags,
+                desc.Usage.0
+            ));
+        }
+    }
+
+    info_out
+}
+
+fn hw_transferred_bytes(frame: &ffmpeg::util::frame::video::Video) -> u64 {
+    let planes = frame.planes();
+    let h = frame.height();
+    let s0 = if planes > 0 {
+        frame.stride(0) as u64
+    } else {
+        0
+    };
+    let s1 = if planes > 1 {
+        frame.stride(1) as u64
+    } else {
+        0
+    };
+    let s2 = if planes > 2 {
+        frame.stride(2) as u64
+    } else {
+        0
+    };
+    s0 * u64::from(h) + (s1 + s2) * u64::from(h.div_ceil(2))
 }
 
 // ── Decoder thread ────────────────────────────────────────────────────────────
@@ -1417,6 +1550,11 @@ fn decoder_thread(
         let mut pool_hits = 0u64;
         let mut pool_misses = 0u64;
         let mut logged_non_nv12 = false;
+        let mut trace_frame_idx: u64 = 0;
+        let mut trace_meta_emitted = false;
+        let mut trace_hw_pool = TraceHwPoolInfo::default();
+        #[cfg(target_os = "windows")]
+        let active_zero_copy_frames = Arc::new(std::sync::atomic::AtomicUsize::new(0));
 
         'loop_playback: loop {
             if stop.load(Ordering::Acquire) {
@@ -1438,7 +1576,34 @@ fn decoder_thread(
 
                 while decoder.receive_frame(&mut raw).is_ok() {
                     let t_decode_done = Instant::now();
+                    let trace_on = nativis_core::frame_trace::is_enabled();
+                    let t_decode_done_ticks = if trace_on {
+                        nativis_core::frame_trace::now_ticks()
+                    } else {
+                        0
+                    };
                     let raw_pts = raw.pts().unwrap_or(0);
+                    let cur_trace_idx = trace_frame_idx;
+                    if trace_on {
+                        trace_frame_idx = trace_frame_idx.wrapping_add(1);
+                        if !trace_meta_emitted {
+                            let target_preview = scale::compute_target_size(
+                                raw.width(),
+                                raw.height(),
+                                &monitor_bounds,
+                                scale::TargetSizeMode::Cover,
+                            );
+                            trace_hw_pool = unsafe {
+                                emit_stream_trace_metadata(
+                                    &raw,
+                                    decoder_mode,
+                                    target_preview.width,
+                                    target_preview.height,
+                                )
+                            };
+                            trace_meta_emitted = true;
+                        }
+                    }
 
                     // Zero-Copy Direct3D 11 VRAM Texture Path (Phase 1)
                     #[cfg(target_os = "windows")]
@@ -1458,20 +1623,61 @@ fn decoder_thread(
                                 }
                                 let cloned_frame = unsafe { ffi::av_frame_clone(raw.as_ptr()) };
                                 if !cloned_frame.is_null() {
-                                    struct AvFrameKeeper(*mut ffi::AVFrame);
+                                    struct AvFrameKeeper {
+                                        frame: *mut ffi::AVFrame,
+                                        live_counter: Arc<std::sync::atomic::AtomicUsize>,
+                                    }
                                     impl Drop for AvFrameKeeper {
                                         fn drop(&mut self) {
-                                            unsafe { ffi::av_frame_free(&mut self.0) };
+                                            self.live_counter.fetch_sub(1, Ordering::Relaxed);
+                                            unsafe { ffi::av_frame_free(&mut self.frame) };
                                         }
                                     }
                                     unsafe impl Send for AvFrameKeeper {}
                                     unsafe impl Sync for AvFrameKeeper {}
 
-                                    let keeper = Arc::new(AvFrameKeeper(cloned_frame));
+                                    active_zero_copy_frames.fetch_add(1, Ordering::Relaxed);
+                                    let keeper = Arc::new(AvFrameKeeper {
+                                        frame: cloned_frame,
+                                        live_counter: Arc::clone(&active_zero_copy_frames),
+                                    });
                                     // AVFrame.data[0] holds ID3D11Texture2D*; data[1] holds array slice index cast from intptr_t
                                     let tex_ptr = unsafe { (*cloned_frame).data[0] as usize };
                                     let sub_idx =
                                         unsafe { (*cloned_frame).data[1] as usize as u32 };
+
+                                    let trace_info = if trace_on {
+                                        let pts_us = if tb.denominator() > 0 {
+                                            ((raw_pts as i128)
+                                                * (tb.numerator() as i128)
+                                                * 1_000_000
+                                                / (tb.denominator() as i128))
+                                                as i64
+                                        } else {
+                                            0
+                                        };
+                                        Some(nativis_core::frame_trace::DecodeTraceData {
+                                            frame_idx: cur_trace_idx,
+                                            pts_us,
+                                            resource_id: None,
+                                            t_decode_done_ticks,
+                                            t_transfer_done_ticks: t_decode_done_ticks,
+                                            decoder_slice_idx: Some(sub_idx),
+                                            decoder_slice_bytes: trace_hw_pool.slice_bytes,
+                                            decoder_pool_bytes: trace_hw_pool.pool_bytes,
+                                            transfer_buf_bytes: 0,
+                                            slot_idx: None,
+                                            slot_hit: None,
+                                            slot_strong_count: None,
+                                            slot_bytes: 0,
+                                            pool_total_bytes: 0,
+                                            live_frames: active_zero_copy_frames
+                                                .load(Ordering::Relaxed)
+                                                as u32,
+                                        })
+                                    } else {
+                                        None
+                                    };
 
                                     let df = DecodedFrame {
                                         width: raw.width(),
@@ -1490,6 +1696,7 @@ fn decoder_thread(
                                             generation: state.generation,
                                             frame_ref: Some(keeper),
                                         })),
+                                        trace_info,
                                     };
 
                                     let decode_us =
@@ -1551,6 +1758,7 @@ fn decoder_thread(
 
                     let mut gpu_downscaled = false;
                     let mut t_gpu_scale_done = t_decode_done;
+                    let mut did_hw_transfer = false;
                     let source = if let Some(state) = hardware.as_ref() {
                         if raw.format() == Pixel::from(state.pixel_format) {
                             if downscale_pref == DownscalePreference::Gpu
@@ -1665,6 +1873,7 @@ fn decoder_thread(
                                     break 'outer;
                                 }
                             }
+                            did_hw_transfer = true;
                             &transferred
                         } else {
                             &raw
@@ -1673,6 +1882,20 @@ fn decoder_thread(
                         &raw
                     };
                     let t_transfer_done = Instant::now();
+                    let t_transfer_done_ticks = if trace_on {
+                        if did_hw_transfer {
+                            nativis_core::frame_trace::now_ticks()
+                        } else {
+                            t_decode_done_ticks
+                        }
+                    } else {
+                        0
+                    };
+                    let trace_transfer_bytes = if trace_on && did_hw_transfer {
+                        hw_transferred_bytes(source)
+                    } else {
+                        0
+                    };
 
                     let source_format = source.format();
                     let source_width = source.width();
@@ -1868,6 +2091,15 @@ fn decoder_thread(
                     // - Copy #1: GPU VRAM -> host memory via av_hwframe_transfer_data.
                     // - Copy #2: FFmpeg AVFrame buffers -> 4-slot pre-allocated planar buffer pool (copy_from_slice).
                     // - Copy #3: Host memory -> GPU staging/texture in sink via D3D11_MAP_WRITE_DISCARD.
+                    let cur_slot_idx = pool_idx as u32;
+                    let pre_strong_count = if trace_on {
+                        pool[pool_idx]
+                            .as_ref()
+                            .map_or(0, |s| Arc::strong_count(&s.y) as u32)
+                    } else {
+                        0
+                    };
+                    let mut slot_hit_flag = false;
                     let (y_plane, uv_plane) = {
                         let slot = &mut pool[pool_idx];
                         pool_idx = (pool_idx + 1) % 4;
@@ -1891,6 +2123,7 @@ fn decoder_thread(
 
                         if reusable {
                             pool_hits += 1;
+                            slot_hit_flag = true;
                             let s = slot.as_ref().unwrap();
                             (Arc::clone(&s.y), Arc::clone(&s.uv))
                         } else {
@@ -1904,6 +2137,51 @@ fn decoder_thread(
                         }
                     };
                     let copy_done = Instant::now();
+
+                    let trace_info = if trace_on {
+                        let pts_us = if tb.denominator() > 0 {
+                            ((raw_pts as i128) * (tb.numerator() as i128) * 1_000_000
+                                / (tb.denominator() as i128)) as i64
+                        } else {
+                            0
+                        };
+                        let slot_bytes = (y_plane.len() + uv_plane.len()) as u64;
+                        let pool_total_bytes: u64 = pool
+                            .iter()
+                            .flatten()
+                            .map(|s| (s.y.len() + s.uv.len()) as u64)
+                            .sum();
+                        let live_pool_frames = pool
+                            .iter()
+                            .flatten()
+                            .filter(|s| Arc::strong_count(&s.y) > 1)
+                            .count() as u32;
+                        let decoder_slice_idx =
+                            if raw.format() == Pixel::from(ffi::AVPixelFormat::AV_PIX_FMT_D3D11) {
+                                Some(unsafe { (*raw.as_ptr()).data[1] as usize as u32 })
+                            } else {
+                                None
+                            };
+                        Some(nativis_core::frame_trace::DecodeTraceData {
+                            frame_idx: cur_trace_idx,
+                            pts_us,
+                            resource_id: None,
+                            t_decode_done_ticks,
+                            t_transfer_done_ticks,
+                            decoder_slice_idx,
+                            decoder_slice_bytes: trace_hw_pool.slice_bytes,
+                            decoder_pool_bytes: trace_hw_pool.pool_bytes,
+                            transfer_buf_bytes: trace_transfer_bytes,
+                            slot_idx: Some(cur_slot_idx),
+                            slot_hit: Some(slot_hit_flag),
+                            slot_strong_count: Some(pre_strong_count),
+                            slot_bytes,
+                            pool_total_bytes,
+                            live_frames: live_pool_frames,
+                        })
+                    } else {
+                        None
+                    };
 
                     let decode_us = t_decode_done.duration_since(t0).as_micros() as u64;
                     let gpu_scale_us =
@@ -1930,6 +2208,7 @@ fn decoder_thread(
                         uv_stride,
                         chroma_height: chroma_h,
                         d3d11_texture: None,
+                        trace_info,
                     };
 
                     total_decode_us += decode_us;

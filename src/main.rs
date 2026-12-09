@@ -59,6 +59,7 @@ fn create_platform() -> Box<dyn Platform> {
 
 fn main() -> Result<()> {
     tracing_subscriber::fmt::init();
+    nativis_core::frame_trace::init_from_env();
 
     let args: Vec<String> = std::env::args().collect();
 
@@ -372,6 +373,7 @@ fn run_daemon(initial_wallpaper: Option<&str>) -> Result<()> {
         Some(asset_path),
     )?;
 
+    nativis_core::frame_trace::flush_and_shutdown();
     Ok(())
 }
 

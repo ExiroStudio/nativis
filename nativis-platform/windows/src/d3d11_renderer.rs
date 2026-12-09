@@ -58,9 +58,11 @@ use windows::{
                     DXGI_FORMAT_R8G8B8A8_UNORM, DXGI_FORMAT_R8G8_UNORM, DXGI_FORMAT_R8_UNORM,
                     DXGI_SAMPLE_DESC,
                 },
-                CreateDXGIFactory1, IDXGIAdapter, IDXGIAdapter1, IDXGIDevice, IDXGIFactory2,
-                IDXGIFactory6, IDXGISwapChain1, DXGI_GPU_PREFERENCE_HIGH_PERFORMANCE,
-                DXGI_GPU_PREFERENCE_MINIMUM_POWER, DXGI_MWA_NO_ALT_ENTER, DXGI_PRESENT,
+                CreateDXGIFactory1, IDXGIAdapter, IDXGIAdapter1, IDXGIAdapter3, IDXGIDevice,
+                IDXGIFactory2, IDXGIFactory6, IDXGISwapChain1,
+                DXGI_GPU_PREFERENCE_HIGH_PERFORMANCE, DXGI_GPU_PREFERENCE_MINIMUM_POWER,
+                DXGI_MEMORY_SEGMENT_GROUP_LOCAL, DXGI_MEMORY_SEGMENT_GROUP_NON_LOCAL,
+                DXGI_MWA_NO_ALT_ENTER, DXGI_PRESENT, DXGI_QUERY_VIDEO_MEMORY_INFO,
                 DXGI_SCALING_STRETCH, DXGI_SWAP_CHAIN_DESC1, DXGI_SWAP_CHAIN_FLAG,
                 DXGI_SWAP_EFFECT_FLIP_DISCARD, DXGI_USAGE_RENDER_TARGET_OUTPUT,
             },
@@ -552,6 +554,87 @@ impl D3D11Renderer {
 
     pub fn generation(&self) -> u64 {
         self.generation
+    }
+
+    pub fn upload_bytes(&self) -> u64 {
+        let mut total = 0u64;
+        if self.y_texture.is_some() {
+            total += u64::from(self.last_video_w) * u64::from(self.last_video_h);
+        }
+        if self.uv_texture.is_some() {
+            total += u64::from(self.last_video_w.div_ceil(2))
+                * u64::from(self.last_video_h.div_ceil(2))
+                * 2;
+        }
+        if self.rgba_texture.is_some() {
+            total += u64::from(self.last_rgba_w) * u64::from(self.last_rgba_h) * 4;
+        }
+        total
+    }
+
+    pub fn renderer_live_bytes(&self) -> u64 {
+        let mut total = 0u64;
+        if self.nv12_gpu_texture.is_some() {
+            total += (u64::from(self.last_zero_copy_w) * u64::from(self.last_zero_copy_h) * 3) / 2;
+        }
+        // Swapchains use BufferCount = 2, DXGI_FORMAT_B8G8R8A8_UNORM (4 Bpp).
+        for out in &self.outputs {
+            total += u64::from(out.width) * u64::from(out.height) * 4 * 2;
+        }
+        total
+    }
+
+    pub fn emit_trace_adapter_info(&self) {
+        if !nativis_core::frame_trace::is_enabled() {
+            return;
+        }
+        unsafe {
+            if let Ok(dxgi_dev) = self.device.cast::<IDXGIDevice>() {
+                if let Ok(adapter) = dxgi_dev.GetAdapter() {
+                    if let Ok(adapter1) = adapter.cast::<IDXGIAdapter1>() {
+                        if let Ok(desc) = adapter1.GetDesc1() {
+                            let name = String::from_utf16_lossy(&desc.Description)
+                                .trim_matches('\0')
+                                .replace(' ', "_");
+                            nativis_core::frame_trace::record_comment(format!(
+                                "dxgi_adapter name={} vendor_id=0x{:04X} device_id=0x{:04X} dedicated_vram_bytes={} shared_sys_bytes={}",
+                                name,
+                                desc.VendorId,
+                                desc.DeviceId,
+                                desc.DedicatedVideoMemory,
+                                desc.SharedSystemMemory
+                            ));
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    pub fn query_dxgi_memory_usage(&self) -> (Option<u64>, Option<u64>) {
+        unsafe {
+            let Ok(dxgi_dev) = self.device.cast::<IDXGIDevice>() else {
+                return (None, None);
+            };
+            let Ok(adapter) = dxgi_dev.GetAdapter() else {
+                return (None, None);
+            };
+            let Ok(adapter3) = adapter.cast::<IDXGIAdapter3>() else {
+                return (None, None);
+            };
+            let mut local = DXGI_QUERY_VIDEO_MEMORY_INFO::default();
+            let local_ok = adapter3
+                .QueryVideoMemoryInfo(0, DXGI_MEMORY_SEGMENT_GROUP_LOCAL, &mut local)
+                .is_ok();
+            let mut nonlocal = DXGI_QUERY_VIDEO_MEMORY_INFO::default();
+            let nonlocal_ok = adapter3
+                .QueryVideoMemoryInfo(0, DXGI_MEMORY_SEGMENT_GROUP_NON_LOCAL, &mut nonlocal)
+                .is_ok();
+            (
+                local_ok.then_some(local.CurrentUsage),
+                nonlocal_ok.then_some(nonlocal.CurrentUsage),
+            )
+        }
     }
 
     /// Check client rects of every monitor HWND and resize swapchains whose bounds changed.

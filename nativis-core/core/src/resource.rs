@@ -197,6 +197,7 @@ impl ResourceManager {
     pub fn free(&self, handle: ResourceHandle) {
         let removed = self.resources.lock().unwrap().remove(&handle);
         drop(removed);
+        crate::frame_trace::record_release(handle.0);
     }
 
     /// Reserved handle for the platform host GPU device descriptor.

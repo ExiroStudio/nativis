@@ -44,6 +44,8 @@ pub struct DecodedFrame {
     pub chroma_height: u32,
     /// Direct3D 11 GPU texture reference (VRAM zero-copy on Windows).
     pub d3d11_texture: Option<Arc<D3D11GpuFrame>>,
+    /// Optional per-frame trace metadata populated only when NATIVIS_FRAME_TRACE is active.
+    pub trace_info: Option<nativis_core::frame_trace::DecodeTraceData>,
 }
 
 impl DecodedFrame {

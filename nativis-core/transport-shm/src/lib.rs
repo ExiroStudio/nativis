@@ -261,6 +261,11 @@ impl ShmSink {
 impl FrameSink for ShmSink {
     fn submit(&mut self, frame: Frame) -> Result<(), MediaError> {
         let started = Instant::now();
+        let t_submit_ticks = if nativis_core::frame_trace::is_enabled() {
+            nativis_core::frame_trace::now_ticks()
+        } else {
+            0
+        };
 
         // ── Phase 3c: Dynamic SHM sizing ─────────────────────────────────────
         // Compute the required buffer size for the incoming frame.
@@ -526,6 +531,22 @@ impl FrameSink for ShmSink {
         }
 
         self.submitted_frames += 1;
+        if nativis_core::frame_trace::is_enabled() {
+            let t_present = nativis_core::frame_trace::now_ticks();
+            let os_sample = if nativis_core::frame_trace::should_sample_os(self.frame_count) {
+                Some(nativis_core::frame_trace::read_linux_statm())
+            } else {
+                None
+            };
+            nativis_core::frame_trace::record_sink(nativis_core::frame_trace::SinkTraceData {
+                resource_id: frame.resource.0,
+                t_submit_ticks,
+                t_present_ticks: Some(t_present),
+                sink_upload_bytes: self.surface.size as u64,
+                renderer_live_bytes: 0,
+                os_sample,
+            });
+        }
         self.total_submit_us += started.elapsed().as_micros() as u64;
         if self.submitted_frames.is_multiple_of(METRICS_INTERVAL) {
             let elapsed_s = self.window_start.elapsed().as_secs_f64().max(0.001);
