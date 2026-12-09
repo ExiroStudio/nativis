@@ -1169,6 +1169,11 @@ fn decoder_thread(
     let mut window_zero_copy_frames: u64 = 0;
     let mut window_readback_frames: u64 = 0;
     let mut thread_window = Instant::now();
+    let metrics_interval: u64 = std::env::var("NATIVIS_METRICS_INTERVAL")
+        .ok()
+        .and_then(|v| v.parse::<u64>().ok())
+        .filter(|&n| n > 0)
+        .unwrap_or(METRICS_INTERVAL);
     let preference = DecodePreference::from_environment();
     let mut allow_hardware = preference != DecodePreference::Software;
     #[cfg_attr(not(target_os = "windows"), allow(unused_variables, unused_mut))]
@@ -1458,7 +1463,7 @@ fn decoder_thread(
                                     window_zero_copy_frames += 1;
                                     decode_count += 1;
 
-                                    if decode_count.is_multiple_of(METRICS_INTERVAL) {
+                                    if decode_count.is_multiple_of(metrics_interval) {
                                         let elapsed_s = thread_window.elapsed().as_secs_f64();
                                         let fps = decode_count as f64 / elapsed_s.max(0.001);
                                         let avg_dec = total_decode_us / decode_count.max(1);
@@ -1868,7 +1873,7 @@ fn decoder_thread(
                     window_readback_frames += 1;
                     decode_count += 1;
 
-                    if decode_count.is_multiple_of(METRICS_INTERVAL) {
+                    if decode_count.is_multiple_of(metrics_interval) {
                         let elapsed_s = thread_window.elapsed().as_secs_f64();
                         let fps = decode_count as f64 / elapsed_s.max(0.001);
                         let avg_dec = total_decode_us / decode_count.max(1);
