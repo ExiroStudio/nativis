@@ -11,13 +11,22 @@ param(
     [string]$ProcessName = "nativis",
     [int]$IntervalSeconds = 5,
     [int]$DurationSeconds = 0,
-    [string]$OutFile = "nativis-mem-sample.csv"
+    [string]$OutFile = "nativis-mem-sample.csv",
+    [string]$DownscaleMode = ""
 )
 
 Set-StrictMode -Version Latest
 $ErrorActionPreference = "Continue"
 
-$header = "timestamp_utc,pid,process_name,working_set_bytes,private_bytes,gpu_dedicated_bytes,gpu_shared_bytes,working_set_mb,private_mb,gpu_dedicated_mb,gpu_shared_mb"
+if ([string]::IsNullOrWhiteSpace($DownscaleMode)) {
+    if (-not [string]::IsNullOrWhiteSpace($env:NATIVIS_VIDEO_DOWNSCALE)) {
+        $DownscaleMode = $env:NATIVIS_VIDEO_DOWNSCALE
+    } else {
+        $DownscaleMode = "unset"
+    }
+}
+
+$header = "timestamp_utc,downscale_mode,pid,process_name,working_set_bytes,private_bytes,gpu_dedicated_bytes,gpu_shared_bytes,working_set_mb,private_mb,gpu_dedicated_mb,gpu_shared_mb"
 Set-Content -Path $OutFile -Value $header -Encoding UTF8
 
 function Get-GpuProcessMemoryBytes {
@@ -60,7 +69,7 @@ function Format-MB {
     return [math]::Round(([double]$Bytes / 1MB), 2).ToString([System.Globalization.CultureInfo]::InvariantCulture)
 }
 
-Write-Host "Sampling '$ProcessName' every ${IntervalSeconds}s -> $OutFile (DurationSeconds=$DurationSeconds, 0=until Ctrl+C)"
+Write-Host "Sampling '$ProcessName' (mode=$DownscaleMode) every ${IntervalSeconds}s -> $OutFile (DurationSeconds=$DurationSeconds, 0=until Ctrl+C)"
 $startTime = Get-Date
 
 while ($true) {
@@ -83,11 +92,11 @@ while ($true) {
             $dedMb = Format-MB $gpu.Dedicated
             $shrMb = Format-MB $gpu.Shared
 
-            $row = "$now,$($p.Id),$($p.ProcessName),$ws,$priv,$dedVal,$shrVal,$wsMb,$privMb,$dedMb,$shrMb"
+            $row = "$now,$DownscaleMode,$($p.Id),$($p.ProcessName),$ws,$priv,$dedVal,$shrVal,$wsMb,$privMb,$dedMb,$shrMb"
             Add-Content -Path $OutFile -Value $row -Encoding UTF8
 
-            Write-Host ("[{0}] PID={1} WS={2} MB Private={3} MB GPU_Ded={4} MB GPU_Shr={5} MB" -f `
-                $now, $p.Id, $wsMb, $privMb, $(if ($dedMb) { $dedMb } else { "N/A" }), $(if ($shrMb) { $shrMb } else { "N/A" }))
+            Write-Host ("[{0}] mode={1} PID={2} WS={3} MB Private={4} MB GPU_Ded={5} MB GPU_Shr={6} MB" -f `
+                $now, $DownscaleMode, $p.Id, $wsMb, $privMb, $(if ($dedMb) { $dedMb } else { "N/A" }), $(if ($shrMb) { $shrMb } else { "N/A" }))
         }
     }
 
