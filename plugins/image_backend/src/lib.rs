@@ -111,24 +111,38 @@ impl MediaBackend for ImageBackend {
             bounds_from_resources(resources)
         };
 
+        let image_downscale = ImageDownscalePreference::from_environment();
+        if let Some(age) = resources.display_bounds_age() {
+            info!(
+                "ImageBackend: bounds from startup (age={:.1}s, source={})",
+                age.as_secs_f64(),
+                bounds_source
+            );
+        }
+
         let src_w = dynamic_img.width();
         let src_h = dynamic_img.height();
-        let dynamic_img =
-            if let Some((target_w, target_h)) = compute_cover_target(src_w, src_h, &monitors) {
+        let dynamic_img = if image_downscale == ImageDownscalePreference::Off {
+            info!(
+                "ImageBackend: no downscale (NATIVIS_IMAGE_DOWNSCALE=off, source={}x{})",
+                src_w, src_h
+            );
+            dynamic_img
+        } else if let Some((target_w, target_h)) = compute_cover_target(src_w, src_h, &monitors) {
+            info!(
+                "ImageBackend: downscaling {}x{} -> {}x{} (Cover, source={})",
+                src_w, src_h, target_w, target_h, bounds_source
+            );
+            dynamic_img.resize_exact(target_w, target_h, image::imageops::FilterType::Triangle)
+        } else {
+            if monitors.is_empty() {
                 info!(
-                    "ImageBackend: downscaling {}x{} -> {}x{} (Cover, source={})",
-                    src_w, src_h, target_w, target_h, bounds_source
+                    "ImageBackend: no downscale (unknown display bounds, source={}x{})",
+                    src_w, src_h
                 );
-                dynamic_img.resize_exact(target_w, target_h, image::imageops::FilterType::Triangle)
-            } else {
-                if monitors.is_empty() {
-                    info!(
-                        "ImageBackend: no downscale (unknown display bounds, source={}x{})",
-                        src_w, src_h
-                    );
-                }
-                dynamic_img
-            };
+            }
+            dynamic_img
+        };
 
         let (width, height) = (dynamic_img.width(), dynamic_img.height());
         let has_alpha = dynamic_img.color().has_alpha();
@@ -257,6 +271,33 @@ impl MediaBackend for ImageBackend {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ImageDownscalePreference {
+    Off,
+    Auto,
+}
+
+impl ImageDownscalePreference {
+    fn from_environment() -> Self {
+        let raw = std::env::var("NATIVIS_IMAGE_DOWNSCALE").unwrap_or_else(|_| "auto".to_owned());
+        Self::parse(&raw)
+    }
+
+    fn parse(raw: &str) -> Self {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "" | "auto" => Self::Auto,
+            "off" | "0" | "false" => Self::Off,
+            other => {
+                warn!(
+                    value = other,
+                    "ImageBackend: unknown NATIVIS_IMAGE_DOWNSCALE value; using auto"
+                );
+                Self::Auto
+            }
+        }
+    }
+}
+
 fn parse_target_resolution_str(val: &str) -> Option<(u32, u32)> {
     let mut parts = val.trim().split(['x', 'X']);
     let w: u32 = parts.next()?.trim().parse().ok()?;
@@ -281,32 +322,48 @@ fn bounds_from_resources(resources: &ResourceManager) -> (Vec<(u32, u32)>, &'sta
     (Vec::new(), "unknown")
 }
 
+#[inline]
+fn round_up_even(value: f64) -> u32 {
+    // Identical to nativis_plugin_video::scale::round_up_even:
+    // subtract tiny epsilon so exact integer products do not ceil to +1/+2
+    // from IEEE-754 noise, round up so target is never 1px below monitor size,
+    // and align to even (>= 2).
+    let n = (value - 1e-9).max(0.0).ceil() as u32;
+    let even = n + (n & 1);
+    even.max(2)
+}
+
+/// Computes Cover target dimensions using the exact same formula as
+/// `plugins/video_backend/src/scale.rs::compute_target_size` (kept local per D4).
 fn compute_cover_target(src_w: u32, src_h: u32, monitors: &[(u32, u32)]) -> Option<(u32, u32)> {
-    if src_w == 0 || src_h == 0 || monitors.is_empty() {
+    if src_w == 0 || src_h == 0 {
         return None;
     }
 
-    let mut max_scale = 0.0_f64;
+    let mut max_scale: Option<f64> = None;
     for &(mw, mh) in monitors {
         if mw == 0 || mh == 0 {
             continue;
         }
         let s = (mw as f64 / src_w as f64).max(mh as f64 / src_h as f64);
-        if s > max_scale {
-            max_scale = s;
-        }
+        max_scale = Some(match max_scale {
+            Some(prev) => prev.max(s),
+            None => s,
+        });
     }
 
-    if max_scale <= 0.0 || max_scale >= 1.0 {
+    let scale = max_scale?;
+    if scale >= 1.0 - 1e-9 {
         return None;
     }
 
-    let tw = ((src_w as f64 * max_scale).round() as u32)
-        .max(1)
-        .min(src_w);
-    let th = ((src_h as f64 * max_scale).round() as u32)
-        .max(1)
-        .min(src_h);
+    let tw = round_up_even(src_w as f64 * scale);
+    let th = round_up_even(src_h as f64 * scale);
+
+    if (tw >= src_w && th >= src_h) || tw > src_w || th > src_h {
+        return None;
+    }
+
     let src_area = u64::from(src_w) * u64::from(src_h);
     let dst_area = u64::from(tw) * u64::from(th);
     if dst_area * 100 >= src_area * 81 {
@@ -380,28 +437,84 @@ mod tests {
     }
 
     #[test]
-    fn test_cover_target_semantics() {
+    fn test_cover_target_semantics_matches_video_scale_vectors() {
         assert_eq!(
             compute_cover_target(3840, 2160, &[(1920, 1080)]),
             Some((1920, 1080))
         );
         assert_eq!(
+            compute_cover_target(3840, 2160, &[(2560, 1440)]),
+            Some((2560, 1440))
+        );
+        assert_eq!(
             compute_cover_target(7680, 4320, &[(1920, 1080)]),
             Some((1920, 1080))
         );
+        // Never upscale same-size or smaller source
+        assert_eq!(compute_cover_target(3840, 2160, &[(3840, 2160)]), None);
+        assert_eq!(compute_cover_target(1280, 720, &[(1920, 1080)]), None);
         // Ultrawide Cover preserves 1080p height instead of shrinking to 1920x804 (Fit)
         assert_eq!(
             compute_cover_target(4096, 1716, &[(1920, 1080)]),
             Some((2578, 1080))
         );
+        // Portrait video on landscape and portrait monitors
+        assert_eq!(
+            compute_cover_target(2160, 3840, &[(1920, 1080)]),
+            Some((1920, 3414))
+        );
+        assert_eq!(
+            compute_cover_target(2160, 3840, &[(1080, 1920)]),
+            Some((1080, 1920))
+        );
+        // Odd dimensions round up (never 1px below monitor) and align to even >= 2
+        let odd = compute_cover_target(3841, 2161, &[(1921, 1081)]).unwrap();
+        assert_eq!(odd.0 % 2, 0);
+        assert_eq!(odd.1 % 2, 0);
+        assert!(odd.0 >= 1921 && odd.1 >= 1081);
+        assert_eq!(compute_cover_target(100, 100, &[(1, 1)]), Some((2, 2)));
         // Multi-monitor picks largest requirement
         assert_eq!(
             compute_cover_target(3840, 2160, &[(1920, 1080), (2560, 1440)]),
             Some((2560, 1440))
         );
-        // Unknown or smaller source never downscales / upscales
+        assert_eq!(
+            compute_cover_target(3840, 2160, &[(1920, 1080), (3840, 2160)]),
+            None
+        );
+        assert_eq!(
+            compute_cover_target(3840, 2160, &[(1920, 1080), (1080, 1920)]),
+            Some((3414, 1920))
+        );
+        // Unknown / zero / <81% savings threshold
         assert_eq!(compute_cover_target(3840, 2160, &[]), None);
-        assert_eq!(compute_cover_target(1280, 720, &[(1920, 1080)]), None);
+        assert_eq!(
+            compute_cover_target(3840, 2160, &[(0, 1080), (1920, 0)]),
+            None
+        );
+        assert_eq!(compute_cover_target(0, 2160, &[(1920, 1080)]), None);
+        assert_eq!(compute_cover_target(2048, 1152, &[(1920, 1080)]), None);
+
+        assert_eq!(
+            ImageDownscalePreference::parse("off"),
+            ImageDownscalePreference::Off
+        );
+        assert_eq!(
+            ImageDownscalePreference::parse("0"),
+            ImageDownscalePreference::Off
+        );
+        assert_eq!(
+            ImageDownscalePreference::parse("false"),
+            ImageDownscalePreference::Off
+        );
+        assert_eq!(
+            ImageDownscalePreference::parse("auto"),
+            ImageDownscalePreference::Auto
+        );
+        assert_eq!(
+            ImageDownscalePreference::parse(""),
+            ImageDownscalePreference::Auto
+        );
     }
 
     #[test]

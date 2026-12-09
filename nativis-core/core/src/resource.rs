@@ -164,6 +164,7 @@ impl Resource for DisplayBoundsResource {
 pub struct ResourceManager {
     resources: Arc<Mutex<HashMap<ResourceHandle, Box<dyn Resource>>>>,
     next_id: Arc<Mutex<u64>>,
+    bounds_updated_at: Arc<Mutex<Option<std::time::Instant>>>,
 }
 
 impl ResourceManager {
@@ -226,6 +227,7 @@ impl ResourceManager {
             .lock()
             .unwrap()
             .insert(Self::DISPLAY_BOUNDS_HANDLE, Box::new(bounds));
+        *self.bounds_updated_at.lock().unwrap() = Some(std::time::Instant::now());
     }
 
     /// Remove registered display bounds (e.g. when display size becomes unknown).
@@ -235,6 +237,7 @@ impl ResourceManager {
             .lock()
             .unwrap()
             .remove(&Self::DISPLAY_BOUNDS_HANDLE);
+        *self.bounds_updated_at.lock().unwrap() = None;
         drop(removed);
     }
 
@@ -244,6 +247,11 @@ impl ResourceManager {
         lock.get(&Self::DISPLAY_BOUNDS_HANDLE)
             .and_then(|r| r.as_any().downcast_ref::<DisplayBoundsResource>())
             .copied()
+    }
+
+    /// Elapsed time since `set_display_bounds` was last called (bounds are captured at startup).
+    pub fn display_bounds_age(&self) -> Option<std::time::Duration> {
+        self.bounds_updated_at.lock().unwrap().map(|t| t.elapsed())
     }
 }
 
@@ -285,12 +293,15 @@ mod tests {
     fn resource_manager_display_bounds_lifecycle() {
         let rm = ResourceManager::new();
         assert!(rm.display_bounds().is_none());
+        assert!(rm.display_bounds_age().is_none());
 
         let bounds = DisplayBoundsResource::from_outputs(&[(1920, 1080)]).unwrap();
         rm.set_display_bounds(bounds);
         assert_eq!(rm.display_bounds(), Some(bounds));
+        assert!(rm.display_bounds_age().is_some());
 
         rm.clear_display_bounds();
         assert!(rm.display_bounds().is_none());
+        assert!(rm.display_bounds_age().is_none());
     }
 }

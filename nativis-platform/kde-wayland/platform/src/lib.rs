@@ -317,28 +317,91 @@ impl Platform for KdeWaylandPlatform {
     }
 
     fn outputs(&self) -> Vec<nativis_core::platform::OutputInfo> {
-        match Command::new("kscreen-doctor").arg("-o").output() {
-            Ok(output) if output.status.success() => {
-                let text = String::from_utf8_lossy(&output.stdout);
-                let parsed = parse_kscreen_doctor_outputs(&text);
-                if parsed.is_empty() {
-                    warn!("kscreen-doctor -o succeeded but yielded no active outputs; reporting unknown bounds");
+        let Some(text) =
+            run_command_stdout_with_timeout("kscreen-doctor", &["-o"], OUTPUT_PROBE_TIMEOUT)
+        else {
+            return Vec::new();
+        };
+        let parsed = parse_kscreen_doctor_outputs(&text);
+        if parsed.is_empty() {
+            warn!(
+                "kscreen-doctor -o succeeded but yielded no active outputs; reporting unknown bounds"
+            );
+        }
+        parsed
+    }
+}
+
+const OUTPUT_PROBE_TIMEOUT: std::time::Duration = std::time::Duration::from_millis(2500);
+
+fn run_command_stdout_with_timeout(
+    program: &str,
+    args: &[&str],
+    timeout: std::time::Duration,
+) -> Option<String> {
+    use std::io::Read;
+    use std::process::Stdio;
+
+    let mut child = match Command::new(program)
+        .args(args)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+    {
+        Ok(c) => c,
+        Err(e) => {
+            warn!(
+                "Failed to run {} {:?} ({}); reporting unknown bounds",
+                program, args, e
+            );
+            return None;
+        }
+    };
+
+    let stdout_pipe = child.stdout.take();
+    let reader_handle = std::thread::spawn(move || {
+        let mut buf = Vec::new();
+        if let Some(mut pipe) = stdout_pipe {
+            let _ = pipe.read_to_end(&mut buf);
+        }
+        buf
+    });
+
+    let deadline = std::time::Instant::now() + timeout;
+    loop {
+        match child.try_wait() {
+            Ok(Some(status)) => {
+                let bytes = reader_handle.join().unwrap_or_default();
+                if status.success() {
+                    return Some(String::from_utf8_lossy(&bytes).into_owned());
                 }
-                parsed
-            }
-            Ok(output) => {
                 warn!(
-                    status = ?output.status.code(),
-                    "kscreen-doctor -o failed; reporting unknown bounds"
+                    status = ?status.code(),
+                    "{} {:?} failed; reporting unknown bounds",
+                    program,
+                    args
                 );
-                Vec::new()
+                return None;
+            }
+            Ok(None) => {
+                if std::time::Instant::now() >= deadline {
+                    warn!(
+                        timeout_ms = timeout.as_millis() as u64,
+                        "{} {:?} timed out; killing and reporting unknown bounds", program, args
+                    );
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    let _ = reader_handle.join();
+                    return None;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(20));
             }
             Err(e) => {
-                warn!(
-                    "Failed to run kscreen-doctor -o ({}); reporting unknown bounds",
-                    e
-                );
-                Vec::new()
+                warn!("Error waiting on {} {:?}: {}; killing", program, args, e);
+                let _ = child.kill();
+                let _ = child.wait();
+                let _ = reader_handle.join();
+                return None;
             }
         }
     }
@@ -548,26 +611,24 @@ pub fn parse_kscreen_doctor_outputs(raw: &str) -> Vec<nativis_core::platform::Ou
 }
 
 fn detect_initial_shm_size() -> usize {
-    // Try to detect primary display resolution via kscreen-doctor
-    if let Ok(output) = Command::new("kscreen-doctor").arg("-o").output() {
-        if output.status.success() {
-            let text = String::from_utf8_lossy(&output.stdout);
-            for line in text.lines() {
-                if let Some(geom_idx) = line.find("Geometry:") {
-                    let part = line[geom_idx + "Geometry:".len()..].trim();
-                    if let Some(res) = part.split_whitespace().nth(1) {
-                        let mut dims = res.split('x');
-                        if let (Some(w_str), Some(h_str)) = (dims.next(), dims.next()) {
-                            if let (Ok(w), Ok(h)) = (w_str.parse::<usize>(), h_str.parse::<usize>())
-                            {
-                                if w > 0 && h > 0 {
-                                    let size = (w * h * 4) + 4096;
-                                    info!(
-                                        "Detected display resolution {}x{}; initialized SHM to {} bytes (~{:.1} MB)",
-                                        w, h, size, size as f64 / (1024.0 * 1024.0)
-                                    );
-                                    return size;
-                                }
+    // Try to detect primary display resolution via kscreen-doctor (bounded timeout)
+    if let Some(text) =
+        run_command_stdout_with_timeout("kscreen-doctor", &["-o"], OUTPUT_PROBE_TIMEOUT)
+    {
+        for line in text.lines() {
+            if let Some(geom_idx) = line.find("Geometry:") {
+                let part = line[geom_idx + "Geometry:".len()..].trim();
+                if let Some(res) = part.split_whitespace().nth(1) {
+                    let mut dims = res.split('x');
+                    if let (Some(w_str), Some(h_str)) = (dims.next(), dims.next()) {
+                        if let (Ok(w), Ok(h)) = (w_str.parse::<usize>(), h_str.parse::<usize>()) {
+                            if w > 0 && h > 0 {
+                                let size = (w * h * 4) + 4096;
+                                info!(
+                                    "Detected display resolution {}x{}; initialized SHM to {} bytes (~{:.1} MB)",
+                                    w, h, size, size as f64 / (1024.0 * 1024.0)
+                                );
+                                return size;
                             }
                         }
                     }
@@ -743,5 +804,21 @@ Output: 1 DP-1 uuid-wrap
         assert_eq!(outputs.len(), 1);
         assert_eq!((outputs[0].width, outputs[0].height), (1920, 1080));
         assert_eq!(outputs[0].refresh_rate_mhz, 144000);
+    }
+
+    #[test]
+    fn output_probe_timeout_kills_hanging_command_without_blocking() {
+        let start = std::time::Instant::now();
+        let res = super::run_command_stdout_with_timeout(
+            "sh",
+            &["-c", "sleep 5"],
+            std::time::Duration::from_millis(80),
+        );
+        let elapsed = start.elapsed();
+        assert!(res.is_none(), "timed-out command must return None");
+        assert!(
+            elapsed < std::time::Duration::from_secs(2),
+            "timed-out command blocked too long: {elapsed:?}"
+        );
     }
 }
