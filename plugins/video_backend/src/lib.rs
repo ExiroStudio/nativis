@@ -192,20 +192,43 @@ fn resolve_target_monitors(resources: &ResourceManager) -> (Vec<(u32, u32)>, &'s
     (Vec::new(), "unknown")
 }
 
+/// Effective downscale policy when `NATIVIS_VIDEO_DOWNSCALE=gpu` does not apply
+/// (e.g. software decode, D3D11VA/CUDA, or `scale_vaapi` init/mid-stream failure).
+/// Falls back to `Auto` so A3 rules govern whether CPU downscale runs (A4.1).
+fn resolve_effective_downscale_pref(
+    pref: DownscalePreference,
+    gpu_scale_active: bool,
+) -> DownscalePreference {
+    match pref {
+        DownscalePreference::Gpu if !gpu_scale_active => DownscalePreference::Auto,
+        other => other,
+    }
+}
+
+/// A3 `auto` CPU downscale gate.
+///
+/// Written rules (all 5 must hold across N >= 5 interleaved rounds to enable CPU downscale by default):
+/// 1. Median FPS >= 98% of unscaled `off` baseline, with no increase in dropped frames.
+/// 2. Median total process CPU delta <= +0.50 pp vs `off`.
+/// 3. Steady-state `pool_misses` does not increase.
+/// 4. Resident memory (`RssAnon + RssShmem`) decreases.
+/// 5. If `[min-max]` CPU delta crosses the +0.50 pp threshold -> inconclusive -> default OFF.
+///
+/// Measured N=5 results (`DOWNSCALE_REPORT_V2.md`):
+/// - Software decode (`hw_device.is_none()`, H.264 & HEVC 4K30/4K60, `bundle-ffmpeg`):
+///   PASS (delta CPU -0.63 to -2.34 pp, max <= +0.054 pp, RAM -53 to -56 MB, 0 misses) -> `auto` ON.
+/// - Hardware decode (`vaapi` 8-bit NV12 & 10-bit P010LE):
+///   FAIL on 4K60 8-bit (`fps` 54.9 < 98% of 60fps) and 4K30 10-bit P010LE (`fps` 26.9 -> 20.2,
+///   delta CPU [+0.323, +0.954] crosses +0.50 pp) -> `auto` OFF (opt-in via `cpu` or `gpu`).
 fn should_enable_cpu_downscale(
     pref: DownscalePreference,
     hw_device: Option<&str>,
-    is_nv12_source: bool,
+    _is_nv12_source: bool,
 ) -> bool {
     match pref {
         DownscalePreference::Off | DownscalePreference::Gpu => false,
         DownscalePreference::Cpu => true,
-        // F4 gate: HW-decoded 8-bit NV12 readback already transfers NV12 directly;
-        // running CPU swscale on top adds >+0.5pp system CPU (4K30 VAAPI) and drops 4K60
-        // below real-time, so `auto` leaves HW NV12 unscaled on CPU (opt-in via `cpu`).
-        // Non-NV12 sources (e.g. SW YUV420P or HW P010LE) already execute swscale to emit NV12,
-        // so single-pass downscale saves RAM without an extra scaler pass.
-        DownscalePreference::Auto => hw_device.is_none() || !is_nv12_source,
+        DownscalePreference::Auto => hw_device.is_none(),
     }
 }
 
@@ -228,9 +251,9 @@ fn no_downscale_reason_label(
         scale::DownscaleDecisionReason::Downscaled => {
             if downscale_pref == DownscalePreference::Gpu {
                 if vaapi_scale_failed {
-                    "GPU scale_vaapi failed; using unscaled readback"
+                    "GPU scale_vaapi failed; fell back to auto policy (CPU downscale off on HW)"
                 } else {
-                    "GPU scale_vaapi unavailable on this decode path"
+                    "GPU scale_vaapi unavailable; fell back to auto policy (CPU downscale off on HW)"
                 }
             } else if !cpu_downscale_allowed {
                 "auto gate disabled CPU downscale on this path (opt-in via NATIVIS_VIDEO_DOWNSCALE=cpu)"
@@ -946,7 +969,18 @@ impl MediaBackend for VideoBackend {
             .spawn(move || decoder_thread(&path_str, tx, stop, res_clone))
             .map_err(|e| MediaError::Open(format!("Failed to spawn decoder thread: {}", e)))?;
 
-        info!("VideoBackend: opened '{}'", source.raw_uri());
+        if let Some(age) = resources.display_bounds_age() {
+            info!(
+                "VideoBackend: opened '{}' (bounds from startup, age={:.1}s)",
+                source.raw_uri(),
+                age.as_secs_f64()
+            );
+        } else {
+            info!(
+                "VideoBackend: opened '{}' (startup bounds unset/unknown)",
+                source.raw_uri()
+            );
+        }
         Ok(())
     }
 
@@ -1367,10 +1401,11 @@ fn decoder_thread(
         let downscale_pref = DownscalePreference::from_environment();
         let scale_flags = scale_flags_from_environment();
         let (monitor_bounds, bounds_source) = resolve_target_monitors(&resources);
-        let mut last_decision_src: Option<(u32, u32, bool)> = None;
+        let mut last_decision_src: Option<(u32, u32, bool, bool)> = None;
         let mut cached_decision: Option<scale::TargetSizeDecision> = None;
-        #[cfg_attr(not(target_os = "windows"), allow(unused_mut))]
+        #[cfg(target_os = "windows")]
         let mut logged_zero_copy_downscale = false;
+        let mut logged_gpu_fallback = false;
 
         // 4-slot pre-allocated planar buffer pool (4 concurrent frames: last_handle + cached_frame + bounded(1) + decoder)
         struct PlanarSlot {
@@ -1513,7 +1548,6 @@ fn decoder_thread(
                             }
                         }
                     }
-                    let _ = logged_zero_copy_downscale;
 
                     let mut gpu_downscaled = false;
                     let mut t_gpu_scale_done = t_decode_done;
@@ -1648,8 +1682,10 @@ fn decoder_thread(
                     }
 
                     let is_nv12_source = source_format == Pixel::NV12;
+                    let effective_downscale_pref =
+                        resolve_effective_downscale_pref(downscale_pref, gpu_downscaled);
                     let cpu_downscale_allowed = should_enable_cpu_downscale(
-                        downscale_pref,
+                        effective_downscale_pref,
                         hardware.as_ref().map(|s| s.device_name),
                         is_nv12_source,
                     );
@@ -1662,7 +1698,12 @@ fn decoder_thread(
                             reason: scale::DownscaleDecisionReason::Downscaled,
                         }
                     } else if last_decision_src
-                        == Some((source_width, source_height, cpu_downscale_allowed))
+                        == Some((
+                            source_width,
+                            source_height,
+                            cpu_downscale_allowed,
+                            vaapi_scale_failed,
+                        ))
                     {
                         cached_decision.unwrap()
                     } else {
@@ -1672,6 +1713,27 @@ fn decoder_thread(
                             &monitor_bounds,
                             scale::TargetSizeMode::Cover,
                         );
+                        if downscale_pref == DownscalePreference::Gpu
+                            && !logged_gpu_fallback
+                            && raw_decision.should_downscale
+                        {
+                            let fallback_why = if hardware.is_none() {
+                                "software decode does not support VAAPI scale_vaapi"
+                            } else if vaapi_scale_failed {
+                                "GPU scale_vaapi failed"
+                            } else if hardware.as_ref().is_some_and(|s| s.device_name != "vaapi") {
+                                "decode backend does not support VAAPI scale_vaapi"
+                            } else {
+                                "VAAPI hw_frames_ctx unavailable"
+                            };
+                            info!(
+                                "[NATIVIS VIDEO] NATIVIS_VIDEO_DOWNSCALE=gpu fell back to auto policy ({}, mode={}, cpu_downscale={})",
+                                fallback_why,
+                                decoder_mode,
+                                if cpu_downscale_allowed { "enabled" } else { "disabled" }
+                            );
+                            logged_gpu_fallback = true;
+                        }
                         let d = if cpu_downscale_allowed {
                             raw_decision
                         } else {
@@ -1692,7 +1754,7 @@ fn decoder_thread(
                                 d.reason,
                                 bounds_source,
                                 decoder_mode,
-                                downscale_pref.as_str(),
+                                effective_downscale_pref.as_str(),
                                 scale_flags
                             );
                         } else {
@@ -1711,8 +1773,12 @@ fn decoder_thread(
                                 downscale_pref.as_str()
                             );
                         }
-                        last_decision_src =
-                            Some((source_width, source_height, cpu_downscale_allowed));
+                        last_decision_src = Some((
+                            source_width,
+                            source_height,
+                            cpu_downscale_allowed,
+                            vaapi_scale_failed,
+                        ));
                         cached_decision = Some(d);
                         d
                     };
@@ -1888,7 +1954,7 @@ fn decoder_thread(
                         let downscale_state = if gpu_downscaled {
                             "gpu"
                         } else if decision.should_downscale {
-                            downscale_pref.as_str()
+                            effective_downscale_pref.as_str()
                         } else {
                             "none"
                         };
@@ -2097,8 +2163,9 @@ mod tests {
         assert_eq!(parse_target_resolution_str("1920x1080x60"), None);
         assert_eq!(parse_target_resolution_str("bad"), None);
 
-        // F4 CPU gate: Auto enables CPU downscale on SW decode and mandatory-swscale
-        // non-NV12 paths, and skips HW-decoded 8-bit NV12 readback (opt-in via `cpu`).
+        // A3 CPU gate: Auto enables CPU downscale only on software decode (`hw_device.is_none()`).
+        // Both HW 8-bit NV12 and HW 10-bit P010LE fail A3 real-time/CPU variance rules on VAAPI
+        // (opt-in via `cpu` or `gpu`).
         assert!(!should_enable_cpu_downscale(
             DownscalePreference::Off,
             None,
@@ -2119,7 +2186,7 @@ mod tests {
             None,
             true
         ));
-        assert!(should_enable_cpu_downscale(
+        assert!(!should_enable_cpu_downscale(
             DownscalePreference::Auto,
             Some("vaapi"),
             false
@@ -2129,9 +2196,34 @@ mod tests {
             Some("vaapi"),
             true
         ));
+        assert!(!should_enable_cpu_downscale(
+            DownscalePreference::Auto,
+            Some("d3d11va"),
+            true
+        ));
         assert!(should_enable_cpu_downscale(
             DownscalePreference::Cpu,
             Some("vaapi"),
+            true
+        ));
+
+        // A4.1: Gpu falls back to Auto when GPU scale does not apply.
+        assert_eq!(
+            resolve_effective_downscale_pref(DownscalePreference::Gpu, true),
+            DownscalePreference::Gpu
+        );
+        assert_eq!(
+            resolve_effective_downscale_pref(DownscalePreference::Gpu, false),
+            DownscalePreference::Auto
+        );
+        assert!(should_enable_cpu_downscale(
+            resolve_effective_downscale_pref(DownscalePreference::Gpu, false),
+            None,
+            false
+        ));
+        assert!(!should_enable_cpu_downscale(
+            resolve_effective_downscale_pref(DownscalePreference::Gpu, false),
+            Some("d3d11va"),
             true
         ));
     }
