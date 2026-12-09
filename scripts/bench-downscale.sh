@@ -81,10 +81,12 @@ for ac in /sys/class/power_supply/AC*/online /sys/class/power_supply/ADP*/online
         break
     fi
 done
-FFMPEG_SYS_VER="$(ffmpeg -version 2>/dev/null | head -n1 || echo unavailable)"
-VAINFO_DRIVER="$(vainfo 2>&1 | awk -F: '/Driver version:/ {gsub(/^[ \t]+/, "", $2); print $2; exit}' || true)"
-VAINFO_API="$(vainfo 2>&1 | awk -F: '/VA-API version:/ {gsub(/^[ \t]+/, "", $2); print $2; exit}' || true)"
-MESA_RPM="$(rpm -q mesa-dri-drivers libva-intel-media-driver intel-media-driver 2>/dev/null | tr '\n' ';' || echo unknown)"
+FFMPEG_SYS_VER="$({ ffmpeg -version 2>/dev/null || true; } | awk 'NR==1{line=$0} END{print line}')"
+FFMPEG_SYS_VER="${FFMPEG_SYS_VER:-unavailable}"
+VAINFO_RAW="$(vainfo 2>&1 || true)"
+VAINFO_DRIVER="$(printf '%s\n' "$VAINFO_RAW" | awk '/Driver version:/ {sub(/^[^:]*:[ \t]*/, ""); line=$0} END{print line}')"
+VAINFO_API="$(printf '%s\n' "$VAINFO_RAW" | awk '/VA-API version:/ {sub(/^[^:]*:[ \t]*/, ""); line=$0} END{print line}')"
+MESA_RPM="$(rpm -q mesa-dri-drivers intel-media-driver 2>/dev/null | tr '\n' ';' || echo unknown)"
 GIT_SHA="$(git rev-parse --short HEAD 2>/dev/null || echo unknown)"
 
 mkdir -p "$(dirname "$OUT_CSV")"
