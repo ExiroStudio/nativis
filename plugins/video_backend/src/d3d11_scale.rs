@@ -212,10 +212,7 @@ pub mod win_vpp {
     };
     use windows::Win32::Graphics::Dxgi::IDXGIDevice;
 
-    use super::{
-        copy_nv12_mapped_planes, make_vpp_color_space_word, select_vpp_format_plan,
-        FormatSupportQuery,
-    };
+    use super::{make_vpp_color_space_word, select_vpp_format_plan, FormatSupportQuery};
 
     #[derive(Debug)]
     pub struct VppError {
@@ -308,7 +305,6 @@ pub mod win_vpp {
 
     pub struct D3D11VideoScaler {
         key: VppKey,
-        device: ID3D11Device,
         context: ID3D11DeviceContext,
         video_device: ID3D11VideoDevice,
         video_context: ID3D11VideoContext,
@@ -317,10 +313,8 @@ pub mod win_vpp {
         lock_ctx: *mut c_void,
         enumerator: ID3D11VideoProcessorEnumerator,
         processor: ID3D11VideoProcessor,
-        output_tex: ID3D11Texture2D,
         output_res: ID3D11Resource,
         output_view: ID3D11VideoProcessorOutputView,
-        staging_tex: ID3D11Texture2D,
         staging_res: ID3D11Resource,
         input_views: HashMap<(usize, u32), ID3D11VideoProcessorInputView>,
     }
@@ -527,7 +521,7 @@ pub mod win_vpp {
                 .cast()
                 .map_err(|e| map_win_err("cast_output_resource", e))?;
 
-            let mut out_view_desc = D3D11_VIDEO_PROCESSOR_OUTPUT_VIEW_DESC {
+            let out_view_desc = D3D11_VIDEO_PROCESSOR_OUTPUT_VIEW_DESC {
                 ViewDimension: D3D11_VPOV_DIMENSION_TEXTURE2D,
                 Anonymous: D3D11_VIDEO_PROCESSOR_OUTPUT_VIEW_DESC_0 {
                     Texture2D: D3D11_TEX2D_VPOV { MipSlice: 0 },
@@ -538,7 +532,7 @@ pub mod win_vpp {
                 .CreateVideoProcessorOutputView(
                     &output_res,
                     &enumerator,
-                    &mut out_view_desc,
+                    &out_view_desc,
                     Some(&mut out_view_opt),
                 )
                 .map_err(|e| map_win_err("CreateVideoProcessorOutputView", e))?;
@@ -586,7 +580,7 @@ pub mod win_vpp {
                         .trim_matches('\0')
                         .to_string()
                 })
-                .unwrap_or_else(|_| "unknown".to_string());
+                .unwrap_or_else(|| "unknown".to_string());
 
             info!(
                 "[NATIVIS VIDEO] d3d11 video processor scale: {}x{} -> {}x{} (adapter={}, format=dxgi({})->NV12, d3d_tex2d={}, d3d_rtv={}, reason={})",
@@ -611,7 +605,6 @@ pub mod win_vpp {
                     hw_frames_data,
                     gpu_generation,
                 },
-                device,
                 context,
                 video_device,
                 video_context,
@@ -620,10 +613,8 @@ pub mod win_vpp {
                 lock_ctx: d3d_ref.lock_ctx,
                 enumerator,
                 processor,
-                output_tex,
                 output_res,
                 output_view,
-                staging_tex,
                 staging_res,
                 input_views: HashMap::new(),
             })

@@ -391,7 +391,7 @@ fn run_command_stdout_with_timeout(
                     );
                     let _ = child.kill();
                     let _ = child.wait();
-                    let _ = reader_handle.join();
+                    drop(reader_handle);
                     return None;
                 }
                 std::thread::sleep(std::time::Duration::from_millis(20));
@@ -400,7 +400,7 @@ fn run_command_stdout_with_timeout(
                 warn!("Error waiting on {} {:?}: {}; killing", program, args, e);
                 let _ = child.kill();
                 let _ = child.wait();
-                let _ = reader_handle.join();
+                drop(reader_handle);
                 return None;
             }
         }
