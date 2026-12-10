@@ -2145,4 +2145,247 @@ mod tests {
         let shm_name = format!("/nativis_test_t6_1m_v1_{}", std::process::id());
         run_multi_consumer_stress(&shm_name, Duration::from_secs(60), 1_000_000);
     }
+
+    #[test]
+    fn test_1080p_frame_inside_4k_shm_region() {
+        use nativis_core::contract::{Frame, FrameSink};
+        use nativis_core::resource::{PixelFormat, PlanarBuffer, PlaneDesc, ResourceManager};
+        use nativis_transport_shm::ShmSink;
+
+        let shm_name = format!("/nativis_test_4k_to_1080p_v1_{}", std::process::id());
+        let resources = ResourceManager::new();
+        let four_k_shm_size = (3840 * 2160 * 3 / 2) + 4096;
+        let mut sink =
+            ShmSink::new(&shm_name, four_k_shm_size, resources.clone()).expect("create 4K ShmSink");
+
+        let h4k = resources.register(Box::new(PlanarBuffer {
+            format: PixelFormat::Nv12,
+            width: 3840,
+            height: 2160,
+            planes: vec![
+                PlaneDesc {
+                    data: Arc::from(vec![0x80; 3840 * 2160]),
+                    stride: 3840,
+                },
+                PlaneDesc {
+                    data: Arc::from(vec![0x80; 3840 * 1080]),
+                    stride: 3840,
+                },
+            ],
+        }));
+        sink.submit(Frame::new(h4k, 3840, 2160, Duration::from_millis(16), true))
+            .expect("submit 4K frame");
+        resources.free(h4k);
+
+        let shm_c_str = std::ffi::CString::new(shm_name).unwrap();
+        let ctx = nativis_create_with_shm(shm_c_str.as_ptr());
+        assert!(!ctx.is_null());
+
+        let mut view = NativisFrameView::empty();
+        assert_eq!(
+            nativis_acquire_frame(ctx, 0, &mut view),
+            NATIVIS_FRAME_STATUS_READY
+        );
+        assert_eq!((view.width, view.height), (3840, 2160));
+        assert_view_invariants(ctx, &view);
+        nativis_end_frame(ctx);
+
+        let h1080 = resources.register(Box::new(PlanarBuffer {
+            format: PixelFormat::Nv12,
+            width: 1920,
+            height: 1080,
+            planes: vec![
+                PlaneDesc {
+                    data: Arc::from(vec![0x42; 1920 * 1080]),
+                    stride: 1920,
+                },
+                PlaneDesc {
+                    data: Arc::from(vec![0x24; 1920 * 540]),
+                    stride: 1920,
+                },
+            ],
+        }));
+        sink.submit(Frame::new(
+            h1080,
+            1920,
+            1080,
+            Duration::from_millis(33),
+            true,
+        ))
+        .expect("submit 1080p frame into 4K SHM");
+        resources.free(h1080);
+
+        assert_eq!(
+            nativis_acquire_frame(ctx, 0, &mut view),
+            NATIVIS_FRAME_STATUS_READY
+        );
+        assert_eq!(view.format, nativis_protocol::NATIVIS_FORMAT_NV12);
+        assert_eq!((view.width, view.height), (1920, 1080));
+        assert_eq!(view.plane_count, 2);
+        assert_eq!((view.planes[0].width, view.planes[0].height), (1920, 1080));
+        assert_eq!(view.planes[0].len, 1920 * 1080);
+        assert_eq!((view.planes[1].width, view.planes[1].height), (960, 540));
+        assert_eq!(view.planes[1].len, 1920 * 540);
+        assert_view_invariants(ctx, &view);
+        nativis_end_frame(ctx);
+
+        let h_uw = resources.register(Box::new(PlanarBuffer {
+            format: PixelFormat::Nv12,
+            width: 2578,
+            height: 1080,
+            planes: vec![
+                PlaneDesc {
+                    data: Arc::from(vec![0x55; 2592 * 1080]),
+                    stride: 2592,
+                },
+                PlaneDesc {
+                    data: Arc::from(vec![0x66; 2592 * 540]),
+                    stride: 2592,
+                },
+            ],
+        }));
+        sink.submit(Frame::new(
+            h_uw,
+            2578,
+            1080,
+            Duration::from_millis(50),
+            true,
+        ))
+        .expect("submit padded 2578x1080 frame into 4K SHM");
+        resources.free(h_uw);
+
+        assert_eq!(
+            nativis_acquire_frame(ctx, 0, &mut view),
+            NATIVIS_FRAME_STATUS_READY
+        );
+        assert_eq!((view.width, view.height), (2578, 1080));
+        assert_eq!(view.planes[0].stride, 2592);
+        assert_eq!(view.planes[0].len, 2592 * 1080);
+        assert_eq!((view.planes[1].width, view.planes[1].height), (1289, 540));
+        assert_eq!(view.planes[1].stride, 2592);
+        assert_eq!(view.planes[1].len, 2592 * 540);
+        assert_view_invariants(ctx, &view);
+        nativis_end_frame(ctx);
+
+        nativis_destroy(ctx);
+    }
+
+    #[test]
+    fn test_midstream_1080p_to_4k_resize_and_back_in_shm_consumer() {
+        use nativis_core::contract::{Frame, FrameSink};
+        use nativis_core::resource::{PixelFormat, PlanarBuffer, PlaneDesc, ResourceManager};
+        use nativis_transport_shm::ShmSink;
+
+        let shm_name = format!("/nativis_test_midstream_v1_{}", std::process::id());
+        let resources = ResourceManager::new();
+        let initial_1080p_shm = (1920 * 1080 * 4) + 4096;
+        let mut sink = ShmSink::new(&shm_name, initial_1080p_shm, resources.clone())
+            .expect("create 1080p ShmSink");
+
+        let h1080 = resources.register(Box::new(PlanarBuffer {
+            format: PixelFormat::Nv12,
+            width: 1920,
+            height: 1080,
+            planes: vec![
+                PlaneDesc {
+                    data: Arc::from(vec![0x11; 1920 * 1080]),
+                    stride: 1920,
+                },
+                PlaneDesc {
+                    data: Arc::from(vec![0x22; 1920 * 540]),
+                    stride: 1920,
+                },
+            ],
+        }));
+        sink.submit(Frame::new(
+            h1080,
+            1920,
+            1080,
+            Duration::from_millis(16),
+            true,
+        ))
+        .expect("submit initial 1080p frame");
+        resources.free(h1080);
+
+        let shm_c_str = std::ffi::CString::new(shm_name).unwrap();
+        let ctx = nativis_create_with_shm(shm_c_str.as_ptr());
+        assert!(!ctx.is_null());
+
+        let mut view = NativisFrameView::empty();
+        assert_eq!(
+            nativis_acquire_frame(ctx, 0, &mut view),
+            NATIVIS_FRAME_STATUS_READY
+        );
+        assert_eq!((view.width, view.height), (1920, 1080));
+        assert_view_invariants(ctx, &view);
+        let fid_1080 = view.frame_id;
+        nativis_end_frame(ctx);
+
+        let h4k = resources.register(Box::new(PlanarBuffer {
+            format: PixelFormat::Nv12,
+            width: 3840,
+            height: 2160,
+            planes: vec![
+                PlaneDesc {
+                    data: Arc::from(vec![0x33; 3840 * 2160]),
+                    stride: 3840,
+                },
+                PlaneDesc {
+                    data: Arc::from(vec![0x44; 3840 * 1080]),
+                    stride: 3840,
+                },
+            ],
+        }));
+        sink.submit(Frame::new(h4k, 3840, 2160, Duration::from_millis(33), true))
+            .expect("submit 4K frame triggering SHM resize");
+        resources.free(h4k);
+
+        assert_eq!(
+            nativis_acquire_frame(ctx, 0, &mut view),
+            NATIVIS_FRAME_STATUS_READY
+        );
+        assert!(view.frame_id > fid_1080);
+        assert_eq!((view.width, view.height), (3840, 2160));
+        assert_eq!(view.planes[0].len, 3840 * 2160);
+        assert_eq!(view.planes[1].len, 3840 * 1080);
+        assert_view_invariants(ctx, &view);
+        let fid_4k = view.frame_id;
+        nativis_end_frame(ctx);
+
+        let h1080_back = resources.register(Box::new(PlanarBuffer {
+            format: PixelFormat::Nv12,
+            width: 1920,
+            height: 1080,
+            planes: vec![
+                PlaneDesc {
+                    data: Arc::from(vec![0x55; 1920 * 1080]),
+                    stride: 1920,
+                },
+                PlaneDesc {
+                    data: Arc::from(vec![0x66; 1920 * 540]),
+                    stride: 1920,
+                },
+            ],
+        }));
+        sink.submit(Frame::new(
+            h1080_back,
+            1920,
+            1080,
+            Duration::from_millis(50),
+            true,
+        ))
+        .expect("submit 1080p frame after 4K resize");
+        resources.free(h1080_back);
+
+        assert_eq!(
+            nativis_acquire_frame(ctx, 0, &mut view),
+            NATIVIS_FRAME_STATUS_READY
+        );
+        assert!(view.frame_id > fid_4k);
+        assert_eq!((view.width, view.height), (1920, 1080));
+        assert_view_invariants(ctx, &view);
+        nativis_end_frame(ctx);
+
+        nativis_destroy(ctx);
+    }
 }

@@ -27,6 +27,10 @@ pub struct WindowsDirectSink {
     #[cfg(windows)]
     throttler: Arc<Throttler>,
     resources: ResourceManager,
+    #[cfg(windows)]
+    trace_frame_counter: u64,
+    #[cfg(windows)]
+    trace_adapter_emitted: bool,
 }
 
 impl WindowsDirectSink {
@@ -57,6 +61,10 @@ impl WindowsDirectSink {
             #[cfg(windows)]
             throttler: _throttler,
             resources,
+            #[cfg(windows)]
+            trace_frame_counter: 0,
+            #[cfg(windows)]
+            trace_adapter_emitted: false,
         })
     }
 
@@ -73,6 +81,10 @@ impl WindowsDirectSink {
             #[cfg(windows)]
             throttler: _throttler,
             resources,
+            #[cfg(windows)]
+            trace_frame_counter: 0,
+            #[cfg(windows)]
+            trace_adapter_emitted: false,
         }
     }
 }
@@ -82,6 +94,52 @@ impl Drop for WindowsDirectSink {
         #[cfg(windows)]
         let _ = self.renderer.lock().take();
     }
+}
+
+#[cfg(windows)]
+fn query_windows_process_mem() -> nativis_core::frame_trace::OsMemSample {
+    use windows::Win32::System::ProcessStatus::{
+        GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS, PROCESS_MEMORY_COUNTERS_EX,
+        PROCESS_MEMORY_COUNTERS_EX2,
+    };
+    use windows::Win32::System::Threading::GetCurrentProcess;
+
+    let mut sample = nativis_core::frame_trace::OsMemSample::default();
+    unsafe {
+        let proc_handle = GetCurrentProcess();
+        let mut ex2 = PROCESS_MEMORY_COUNTERS_EX2 {
+            cb: std::mem::size_of::<PROCESS_MEMORY_COUNTERS_EX2>() as u32,
+            ..Default::default()
+        };
+        if GetProcessMemoryInfo(
+            proc_handle,
+            (&mut ex2 as *mut PROCESS_MEMORY_COUNTERS_EX2).cast::<PROCESS_MEMORY_COUNTERS>(),
+            ex2.cb,
+        )
+        .is_ok()
+        {
+            sample.working_set_bytes = Some(ex2.WorkingSetSize as u64);
+            sample.private_bytes = Some(ex2.PrivateUsage as u64);
+            sample.private_ws_bytes = Some(ex2.PrivateWorkingSetSize as u64);
+            return sample;
+        }
+
+        let mut ex = PROCESS_MEMORY_COUNTERS_EX {
+            cb: std::mem::size_of::<PROCESS_MEMORY_COUNTERS_EX>() as u32,
+            ..Default::default()
+        };
+        if GetProcessMemoryInfo(
+            proc_handle,
+            (&mut ex as *mut PROCESS_MEMORY_COUNTERS_EX).cast::<PROCESS_MEMORY_COUNTERS>(),
+            ex.cb,
+        )
+        .is_ok()
+        {
+            sample.working_set_bytes = Some(ex.WorkingSetSize as u64);
+            sample.private_bytes = Some(ex.PrivateUsage as u64);
+        }
+    }
+    sample
 }
 
 impl FrameSink for WindowsDirectSink {
@@ -96,6 +154,13 @@ impl FrameSink for WindowsDirectSink {
                 return Ok(());
             }
 
+            let trace_on = nativis_core::frame_trace::is_enabled();
+            let t_submit_ticks = if trace_on {
+                nativis_core::frame_trace::now_ticks()
+            } else {
+                0
+            };
+
             let mut renderer_guard = self.renderer.lock();
             let renderer = match renderer_guard.as_mut() {
                 Some(r) => r,
@@ -105,6 +170,11 @@ impl FrameSink for WindowsDirectSink {
                     ))
                 }
             };
+
+            if trace_on && !self.trace_adapter_emitted {
+                renderer.emit_trace_adapter_info();
+                self.trace_adapter_emitted = true;
+            }
 
             // 1. Adjust all per-monitor swapchain buffers if any monitor window changed size
             if let Err(e) = renderer.sync_output_sizes() {
@@ -186,6 +256,31 @@ impl FrameSink for WindowsDirectSink {
                 Some(true) => {
                     if let Err(e) = renderer.present() {
                         warn!("D3D11 present error: {}", e);
+                    }
+                    if trace_on {
+                        let t_present_ticks = nativis_core::frame_trace::now_ticks();
+                        let os_sample = if nativis_core::frame_trace::should_sample_os(
+                            self.trace_frame_counter,
+                        ) {
+                            let mut os = query_windows_process_mem();
+                            let (local, nonlocal) = renderer.query_dxgi_memory_usage();
+                            os.gpu_local_bytes = local;
+                            os.gpu_nonlocal_bytes = nonlocal;
+                            Some(os)
+                        } else {
+                            None
+                        };
+                        self.trace_frame_counter = self.trace_frame_counter.wrapping_add(1);
+                        nativis_core::frame_trace::record_sink(
+                            nativis_core::frame_trace::SinkTraceData {
+                                resource_id: frame.resource.0,
+                                t_submit_ticks,
+                                t_present_ticks: Some(t_present_ticks),
+                                sink_upload_bytes: renderer.upload_bytes(),
+                                renderer_live_bytes: renderer.renderer_live_bytes(),
+                                os_sample,
+                            },
+                        );
                     }
                     Ok(())
                 }

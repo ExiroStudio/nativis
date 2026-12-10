@@ -315,29 +315,320 @@ impl Platform for KdeWaylandPlatform {
             ShmSink::new("/nativis_shm", shm_size, resources.clone()).map_err(|e| anyhow!(e))?;
         Ok(Box::new(sink))
     }
+
+    fn outputs(&self) -> Vec<nativis_core::platform::OutputInfo> {
+        let Some(text) =
+            run_command_stdout_with_timeout("kscreen-doctor", &["-o"], OUTPUT_PROBE_TIMEOUT)
+        else {
+            return Vec::new();
+        };
+        let parsed = parse_kscreen_doctor_outputs(&text);
+        if parsed.is_empty() {
+            warn!(
+                "kscreen-doctor -o succeeded but yielded no active outputs; reporting unknown bounds"
+            );
+        }
+        parsed
+    }
+}
+
+const OUTPUT_PROBE_TIMEOUT: std::time::Duration = std::time::Duration::from_millis(2500);
+
+fn run_command_stdout_with_timeout(
+    program: &str,
+    args: &[&str],
+    timeout: std::time::Duration,
+) -> Option<String> {
+    use std::io::Read;
+    use std::process::Stdio;
+
+    let mut child = match Command::new(program)
+        .args(args)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+    {
+        Ok(c) => c,
+        Err(e) => {
+            warn!(
+                "Failed to run {} {:?} ({}); reporting unknown bounds",
+                program, args, e
+            );
+            return None;
+        }
+    };
+
+    let stdout_pipe = child.stdout.take();
+    let reader_handle = std::thread::spawn(move || {
+        let mut buf = Vec::new();
+        if let Some(mut pipe) = stdout_pipe {
+            let _ = pipe.read_to_end(&mut buf);
+        }
+        buf
+    });
+
+    let deadline = std::time::Instant::now() + timeout;
+    loop {
+        match child.try_wait() {
+            Ok(Some(status)) => {
+                let bytes = reader_handle.join().unwrap_or_default();
+                if status.success() {
+                    return Some(String::from_utf8_lossy(&bytes).into_owned());
+                }
+                warn!(
+                    status = ?status.code(),
+                    "{} {:?} failed; reporting unknown bounds",
+                    program,
+                    args
+                );
+                return None;
+            }
+            Ok(None) => {
+                if std::time::Instant::now() >= deadline {
+                    warn!(
+                        timeout_ms = timeout.as_millis() as u64,
+                        "{} {:?} timed out; killing and reporting unknown bounds", program, args
+                    );
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    drop(reader_handle);
+                    return None;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(20));
+            }
+            Err(e) => {
+                warn!("Error waiting on {} {:?}: {}; killing", program, args, e);
+                let _ = child.kill();
+                let _ = child.wait();
+                drop(reader_handle);
+                return None;
+            }
+        }
+    }
+}
+
+fn strip_ansi_escapes(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    let mut chars = input.chars().peekable();
+    while let Some(c) = chars.next() {
+        if c == '\x1b' {
+            if chars.peek() == Some(&'[') {
+                chars.next();
+                for nc in chars.by_ref() {
+                    if nc.is_ascii_alphabetic() {
+                        break;
+                    }
+                }
+            }
+        } else {
+            out.push(c);
+        }
+    }
+    out
+}
+
+fn parse_mode_token(token: &str) -> Option<(u32, u32, u32)> {
+    // Active mode tokens look like: "2:1920x1080@60.00*" or "29:1920x1080@144.00*!"
+    if !token.contains('*') {
+        return None;
+    }
+    let after_colon = token.split_once(':').map(|(_, r)| r).unwrap_or(token);
+    let (res_part, rate_part) = match after_colon.split_once('@') {
+        Some((r, hz)) => (r, Some(hz)),
+        None => (after_colon.trim_end_matches(['*', '!']), None),
+    };
+    let (w_str, h_str) = res_part.split_once('x')?;
+    let w = w_str.trim().parse::<u32>().ok()?;
+    let h = h_str.trim().parse::<u32>().ok()?;
+    if w == 0 || h == 0 {
+        return None;
+    }
+    let refresh_mhz = rate_part
+        .and_then(|s| s.trim_end_matches(['*', '!']).parse::<f64>().ok())
+        .map(|hz| (hz * 1000.0).round() as u32)
+        .filter(|&mhz| mhz > 0)
+        .unwrap_or(60000);
+    Some((w, h, refresh_mhz))
+}
+
+/// Parses `kscreen-doctor -o` output into physical-pixel `OutputInfo` entries.
+/// Uses the active `*` mode in `Modes:` (never the DPI-scaled `Geometry:` size).
+/// Returns an empty vector if no enabled, connected output with a valid active mode is found.
+pub fn parse_kscreen_doctor_outputs(raw: &str) -> Vec<nativis_core::platform::OutputInfo> {
+    let clean = strip_ansi_escapes(raw);
+
+    struct PendingOutput {
+        id: String,
+        name: String,
+        enabled: bool,
+        connected: bool,
+        priority: Option<u32>,
+        x: i32,
+        y: i32,
+        scale: f64,
+        rotation: u32,
+        active_mode: Option<(u32, u32, u32)>,
+        in_modes: bool,
+    }
+
+    let mut pending: Vec<PendingOutput> = Vec::new();
+    let mut current: Option<PendingOutput> = None;
+
+    for raw_line in clean.lines() {
+        let trimmed = raw_line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        if let Some(rest) = trimmed.strip_prefix("Output:") {
+            if let Some(prev) = current.take() {
+                pending.push(prev);
+            }
+            let mut parts = rest.split_whitespace();
+            let idx_str = parts.next().unwrap_or("0");
+            let name = parts.next().unwrap_or("unknown").to_string();
+            let uuid = parts.next().unwrap_or(idx_str).to_string();
+            current = Some(PendingOutput {
+                id: uuid,
+                name,
+                enabled: false,
+                connected: false,
+                priority: None,
+                x: 0,
+                y: 0,
+                scale: 1.0,
+                rotation: 1,
+                active_mode: None,
+                in_modes: false,
+            });
+            continue;
+        }
+
+        let Some(ref mut cur) = current else {
+            continue;
+        };
+
+        if trimmed == "enabled" {
+            cur.enabled = true;
+            cur.in_modes = false;
+        } else if trimmed == "disabled" {
+            cur.enabled = false;
+            cur.in_modes = false;
+        } else if trimmed == "connected" {
+            cur.connected = true;
+            cur.in_modes = false;
+        } else if trimmed == "disconnected" {
+            cur.connected = false;
+            cur.in_modes = false;
+        } else if let Some(prio) = trimmed.strip_prefix("priority ") {
+            cur.in_modes = false;
+            cur.priority = prio.trim().parse::<u32>().ok();
+        } else if let Some(scale_str) = trimmed.strip_prefix("Scale:") {
+            cur.in_modes = false;
+            if let Ok(s) = scale_str.trim().parse::<f64>() {
+                if s > 0.0 {
+                    cur.scale = s;
+                }
+            }
+        } else if let Some(rot_str) = trimmed.strip_prefix("Rotation:") {
+            cur.in_modes = false;
+            if let Ok(r) = rot_str.trim().parse::<u32>() {
+                cur.rotation = r;
+            }
+        } else if let Some(geom) = trimmed.strip_prefix("Geometry:") {
+            cur.in_modes = false;
+            let mut gparts = geom.split_whitespace();
+            if let Some(pos) = gparts.next() {
+                if let Some((xs, ys)) = pos.split_once(',') {
+                    if let (Ok(x), Ok(y)) = (xs.parse::<i32>(), ys.parse::<i32>()) {
+                        cur.x = x;
+                        cur.y = y;
+                    }
+                }
+            }
+        } else if let Some(modes_rest) = trimmed.strip_prefix("Modes:") {
+            cur.in_modes = true;
+            for tok in modes_rest.split_whitespace() {
+                if let Some(m) = parse_mode_token(tok) {
+                    cur.active_mode = Some(m);
+                }
+            }
+        } else if cur.in_modes
+            && trimmed
+                .split_whitespace()
+                .next()
+                .and_then(|tok| tok.split_once(':'))
+                .is_some_and(|(id, rest)| {
+                    !id.is_empty() && id.bytes().all(|b| b.is_ascii_digit()) && rest.contains('x')
+                })
+        {
+            for tok in trimmed.split_whitespace() {
+                if let Some(m) = parse_mode_token(tok) {
+                    cur.active_mode = Some(m);
+                }
+            }
+        } else {
+            cur.in_modes = false;
+        }
+    }
+    if let Some(last) = current {
+        pending.push(last);
+    }
+
+    let mut out: Vec<nativis_core::platform::OutputInfo> = Vec::new();
+    let has_priority_one = pending
+        .iter()
+        .any(|p| p.enabled && p.connected && p.active_mode.is_some() && p.priority == Some(1));
+
+    for p in pending {
+        if !p.enabled || !p.connected {
+            continue;
+        }
+        let Some((mut width, mut height, refresh_rate_mhz)) = p.active_mode else {
+            continue;
+        };
+        // KScreen Rotation: 1=None, 2=Left (90°), 4=Inverted (180°), 8=Right (270°)
+        if p.rotation == 2 || p.rotation == 8 {
+            std::mem::swap(&mut width, &mut height);
+        }
+        let is_primary = if has_priority_one {
+            p.priority == Some(1)
+        } else {
+            out.is_empty()
+        };
+        out.push(nativis_core::platform::OutputInfo {
+            id: p.id,
+            name: p.name,
+            x: p.x,
+            y: p.y,
+            width,
+            height,
+            scale_factor: p.scale,
+            refresh_rate_mhz,
+            is_primary,
+        });
+    }
+    out
 }
 
 fn detect_initial_shm_size() -> usize {
-    // Try to detect primary display resolution via kscreen-doctor
-    if let Ok(output) = Command::new("kscreen-doctor").arg("-o").output() {
-        if output.status.success() {
-            let text = String::from_utf8_lossy(&output.stdout);
-            for line in text.lines() {
-                if let Some(geom_idx) = line.find("Geometry:") {
-                    let part = line[geom_idx + "Geometry:".len()..].trim();
-                    if let Some(res) = part.split_whitespace().nth(1) {
-                        let mut dims = res.split('x');
-                        if let (Some(w_str), Some(h_str)) = (dims.next(), dims.next()) {
-                            if let (Ok(w), Ok(h)) = (w_str.parse::<usize>(), h_str.parse::<usize>())
-                            {
-                                if w > 0 && h > 0 {
-                                    let size = (w * h * 4) + 4096;
-                                    info!(
-                                        "Detected display resolution {}x{}; initialized SHM to {} bytes (~{:.1} MB)",
-                                        w, h, size, size as f64 / (1024.0 * 1024.0)
-                                    );
-                                    return size;
-                                }
+    // Try to detect primary display resolution via kscreen-doctor (bounded timeout)
+    if let Some(text) =
+        run_command_stdout_with_timeout("kscreen-doctor", &["-o"], OUTPUT_PROBE_TIMEOUT)
+    {
+        for line in text.lines() {
+            if let Some(geom_idx) = line.find("Geometry:") {
+                let part = line[geom_idx + "Geometry:".len()..].trim();
+                if let Some(res) = part.split_whitespace().nth(1) {
+                    let mut dims = res.split('x');
+                    if let (Some(w_str), Some(h_str)) = (dims.next(), dims.next()) {
+                        if let (Ok(w), Ok(h)) = (w_str.parse::<usize>(), h_str.parse::<usize>()) {
+                            if w > 0 && h > 0 {
+                                let size = (w * h * 4) + 4096;
+                                info!(
+                                    "Detected display resolution {}x{}; initialized SHM to {} bytes (~{:.1} MB)",
+                                    w, h, size, size as f64 / (1024.0 * 1024.0)
+                                );
+                                return size;
                             }
                         }
                     }
@@ -399,5 +690,135 @@ fn run_screensaver_monitor(sender: nativis_core::platform::PlatformEventSender) 
 impl Drop for KdeWaylandPlatform {
     fn drop(&mut self) {
         info!("KdeWaylandPlatform shutting down...");
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::parse_kscreen_doctor_outputs;
+
+    #[test]
+    fn parses_real_multi_monitor_kscreen_doctor_output() {
+        let sample = "\
+Output: 1 HDMI-A-1 f885c63c-1354-4bd2-8d90-9fe2c80993f4
+\tenabled
+\tconnected
+\tpriority 2
+\tHDMI
+\tModes:  1:1440x900@59.89!  2:1920x1080@60.00*  3:1280x720@60.00
+\tGeometry: 941,0 1920x1080
+\tScale: 1
+\tRotation: 1
+Output: 2 eDP-1 56a0c556-3d0a-4bdc-b550-5cad4cf0a312
+\tenabled
+\tconnected
+\tpriority 1
+\tPanel
+\tModes:  29:1920x1080@144.00*!  30:1920x1080@60.00
+\tGeometry: 0,1080 1920x1080
+\tScale: 1
+\tRotation: 1
+";
+        let outputs = parse_kscreen_doctor_outputs(sample);
+        assert_eq!(outputs.len(), 2);
+
+        assert_eq!(outputs[0].name, "HDMI-A-1");
+        assert_eq!(outputs[0].width, 1920);
+        assert_eq!(outputs[0].height, 1080);
+        assert_eq!(outputs[0].refresh_rate_mhz, 60000);
+        assert!(!outputs[0].is_primary);
+
+        assert_eq!(outputs[1].name, "eDP-1");
+        assert_eq!(outputs[1].width, 1920);
+        assert_eq!(outputs[1].height, 1080);
+        assert_eq!(outputs[1].refresh_rate_mhz, 144000);
+        assert!(outputs[1].is_primary);
+    }
+
+    #[test]
+    fn uses_physical_pixels_not_scaled_geometry_when_scale_differs_from_one() {
+        let sample = "\
+\x1b[32mOutput: 1 DP-1 1111-2222\x1b[0m
+\tenabled
+\tconnected
+\tpriority 1
+\tModes:  1:3840x2160@60.00*!  2:1920x1080@60.00
+\tGeometry: 0,0 1920x1080
+\tScale: 2
+\tRotation: 1
+";
+        let outputs = parse_kscreen_doctor_outputs(sample);
+        assert_eq!(outputs.len(), 1);
+        assert_eq!(outputs[0].width, 3840);
+        assert_eq!(outputs[0].height, 2160);
+        assert_eq!(outputs[0].scale_factor, 2.0);
+    }
+
+    #[test]
+    fn skips_disabled_disconnected_and_handles_portrait_and_empty() {
+        let sample = "\
+Output: 1 DP-1 uuid-1
+\tdisabled
+\tconnected
+\tModes:  1:3840x2160@60.00*
+\tGeometry: 0,0 3840x2160
+\tScale: 1
+Output: 2 DP-2 uuid-2
+\tenabled
+\tdisconnected
+\tModes:  1:1920x1080@60.00*
+Output: 3 HDMI-A-2 uuid-3
+\tenabled
+\tconnected
+\tpriority 1
+\tModes:  1:2560x1440@75.00*!
+\tGeometry: 0,0 1440x2560
+\tScale: 1
+\tRotation: 2
+";
+        let outputs = parse_kscreen_doctor_outputs(sample);
+        assert_eq!(outputs.len(), 1);
+        assert_eq!(outputs[0].name, "HDMI-A-2");
+        assert_eq!(outputs[0].width, 1440);
+        assert_eq!(outputs[0].height, 2560);
+
+        assert!(parse_kscreen_doctor_outputs("").is_empty());
+        assert!(parse_kscreen_doctor_outputs("No outputs found").is_empty());
+    }
+
+    #[test]
+    fn parses_wrapped_multiline_modes_list() {
+        let sample = "\
+Output: 1 DP-1 uuid-wrap
+\tenabled
+\tconnected
+\tpriority 1
+\tModes:  1:3840x2160@60.00  2:2560x1440@60.00
+\t        3:1920x1080@144.00*!  4:1280x720@60.00
+\tCustom modes: None
+\tGeometry: 0,0 1920x1080
+\tScale: 1
+\tRotation: 1
+";
+        let outputs = parse_kscreen_doctor_outputs(sample);
+        assert_eq!(outputs.len(), 1);
+        assert_eq!((outputs[0].width, outputs[0].height), (1920, 1080));
+        assert_eq!(outputs[0].refresh_rate_mhz, 144000);
+    }
+
+    #[test]
+    fn output_probe_timeout_kills_hanging_command_without_blocking() {
+        let start = std::time::Instant::now();
+        let res = super::run_command_stdout_with_timeout(
+            "sh",
+            &["-c", "sleep 5"],
+            std::time::Duration::from_millis(80),
+        );
+        let elapsed = start.elapsed();
+        assert!(res.is_none(), "timed-out command must return None");
+        assert!(
+            elapsed < std::time::Duration::from_secs(2),
+            "timed-out command blocked too long: {elapsed:?}"
+        );
     }
 }

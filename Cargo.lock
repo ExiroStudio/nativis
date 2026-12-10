@@ -3123,10 +3123,15 @@ dependencies = [
  "crossbeam-channel",
  "ffmpeg-next",
  "ffmpeg-sys-next",
+ "libc",
  "nativis-asset",
  "nativis-core",
+ "nativis-runtime",
+ "nativis-transport-shm",
  "thiserror 2.0.19",
  "tracing",
+ "tracing-subscriber",
+ "windows 0.58.0",
 ]
 
 [[package]]

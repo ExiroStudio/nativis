@@ -36,7 +36,9 @@
 //! ```
 //! Dropping VideoBackend drops the Receiver, which signals the decoder thread to exit.
 
+mod d3d11_scale;
 mod frame;
+pub mod scale;
 
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
@@ -88,6 +90,371 @@ impl DecodePreference {
                     );
                 }
                 Self::Auto
+            }
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum DownscalePreference {
+    Off,
+    Auto,
+    Cpu,
+    Gpu,
+}
+
+impl DownscalePreference {
+    fn from_environment() -> Self {
+        let raw = std::env::var("NATIVIS_VIDEO_DOWNSCALE").unwrap_or_else(|_| "auto".to_owned());
+        Self::parse(&raw)
+    }
+
+    fn parse(raw: &str) -> Self {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "" | "auto" => Self::Auto,
+            "off" | "0" | "false" => Self::Off,
+            "cpu" => Self::Cpu,
+            "gpu" => Self::Gpu,
+            value => {
+                warn!(
+                    value,
+                    "[NATIVIS VIDEO] unknown NATIVIS_VIDEO_DOWNSCALE value; using auto"
+                );
+                Self::Auto
+            }
+        }
+    }
+
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::Off => "off",
+            Self::Auto => "auto",
+            Self::Cpu => "cpu",
+            Self::Gpu => "gpu",
+        }
+    }
+}
+
+fn scale_flags_from_environment() -> ScaleFlags {
+    match std::env::var("NATIVIS_VIDEO_SCALE_FLAGS")
+        .unwrap_or_default()
+        .trim()
+        .to_ascii_lowercase()
+        .as_str()
+    {
+        "" | "area" => ScaleFlags::AREA,
+        "bilinear" => ScaleFlags::BILINEAR,
+        "bicubic" => ScaleFlags::BICUBIC,
+        "fast_bilinear" => ScaleFlags::FAST_BILINEAR,
+        other => {
+            warn!(
+                value = other,
+                "[NATIVIS VIDEO] unknown NATIVIS_VIDEO_SCALE_FLAGS; using AREA"
+            );
+            ScaleFlags::AREA
+        }
+    }
+}
+
+fn parse_target_resolution_str(val: &str) -> Option<(u32, u32)> {
+    let mut parts = val.trim().split(['x', 'X']);
+    let w: u32 = parts.next()?.trim().parse().ok()?;
+    let h: u32 = parts.next()?.trim().parse().ok()?;
+    if parts.next().is_some() || w == 0 || h == 0 {
+        return None;
+    }
+    Some((w, h))
+}
+
+fn resolve_target_monitors(resources: &ResourceManager) -> (Vec<(u32, u32)>, &'static str) {
+    if let Ok(raw) = std::env::var("NATIVIS_TARGET_RESOLUTION") {
+        if !raw.trim().is_empty() {
+            if let Some((w, h)) = parse_target_resolution_str(&raw) {
+                return (vec![(w, h)], "env:NATIVIS_TARGET_RESOLUTION");
+            }
+            warn!(
+                value = %raw,
+                "[NATIVIS VIDEO] invalid NATIVIS_TARGET_RESOLUTION (expected WxH); falling back to display bounds"
+            );
+        }
+    }
+
+    if let Some(bounds) = resources.display_bounds() {
+        let list: Vec<(u32, u32)> = bounds
+            .outputs()
+            .iter()
+            .map(|o| (o.width, o.height))
+            .collect();
+        if !list.is_empty() {
+            return (list, "DisplayBoundsResource");
+        }
+    }
+
+    (Vec::new(), "unknown")
+}
+
+/// Effective downscale policy when `NATIVIS_VIDEO_DOWNSCALE=gpu` does not apply
+/// (e.g. software decode, D3D11VA/CUDA, or `scale_vaapi` init/mid-stream failure).
+/// Falls back to `Auto` so A3 rules govern whether CPU downscale runs (A4.1).
+fn resolve_effective_downscale_pref(
+    pref: DownscalePreference,
+    gpu_scale_active: bool,
+) -> DownscalePreference {
+    match pref {
+        DownscalePreference::Gpu if !gpu_scale_active => DownscalePreference::Auto,
+        other => other,
+    }
+}
+
+/// A3 `auto` CPU downscale gate.
+///
+/// Written rules (all 5 must hold across N >= 5 interleaved rounds to enable CPU downscale by default):
+/// 1. Median FPS >= 98% of unscaled `off` baseline, with no increase in dropped frames.
+/// 2. Median total process CPU delta <= +0.50 pp vs `off`.
+/// 3. Steady-state `pool_misses` does not increase.
+/// 4. Resident memory (`RssAnon + RssShmem`) decreases.
+/// 5. If `[min-max]` CPU delta crosses the +0.50 pp threshold -> inconclusive -> default OFF.
+///
+/// Measured N=5 results (`DOWNSCALE_REPORT_V2.md`):
+/// - Software decode (`hw_device.is_none()`, H.264 & HEVC 4K30/4K60, `bundle-ffmpeg`):
+///   PASS (delta CPU -0.63 to -2.34 pp, max <= +0.054 pp, RAM -53 to -56 MB, 0 misses) -> `auto` ON.
+/// - Hardware decode (`vaapi` 8-bit NV12 & 10-bit P010LE):
+///   FAIL on 4K60 8-bit (`fps` 54.9 < 98% of 60fps) and 4K30 10-bit P010LE (`fps` 26.9 -> 20.2,
+///   delta CPU [+0.323, +0.954] crosses +0.50 pp) -> `auto` OFF (opt-in via `cpu` or `gpu`).
+fn should_enable_cpu_downscale(
+    pref: DownscalePreference,
+    hw_device: Option<&str>,
+    _is_nv12_source: bool,
+) -> bool {
+    match pref {
+        DownscalePreference::Off | DownscalePreference::Gpu => false,
+        DownscalePreference::Cpu => true,
+        DownscalePreference::Auto => hw_device.is_none(),
+    }
+}
+
+fn no_downscale_reason_label(
+    downscale_pref: DownscalePreference,
+    cpu_downscale_allowed: bool,
+    raw_decision: scale::TargetSizeDecision,
+    vaapi_scale_failed: bool,
+) -> &'static str {
+    if downscale_pref == DownscalePreference::Off {
+        return "NATIVIS_VIDEO_DOWNSCALE=off";
+    }
+    match raw_decision.reason {
+        scale::DownscaleDecisionReason::UnknownDisplayBounds => "unknown display bounds",
+        scale::DownscaleDecisionReason::SourceFitsDisplay => "source fits display (no upscale)",
+        scale::DownscaleDecisionReason::BelowSavingsThreshold => {
+            "target >= 81% of source pixels (below threshold)"
+        }
+        scale::DownscaleDecisionReason::InvalidSourceDimensions => "invalid source dimensions",
+        scale::DownscaleDecisionReason::Downscaled => {
+            if downscale_pref == DownscalePreference::Gpu {
+                if vaapi_scale_failed {
+                    "GPU scale_vaapi failed; fell back to auto policy (CPU downscale off on HW)"
+                } else {
+                    "GPU scale_vaapi unavailable; fell back to auto policy (CPU downscale off on HW)"
+                }
+            } else if !cpu_downscale_allowed {
+                "auto gate disabled CPU downscale on this path (opt-in via NATIVIS_VIDEO_DOWNSCALE=cpu)"
+            } else {
+                "downscale skipped"
+            }
+        }
+    }
+}
+
+struct VaapiScaleGraph {
+    graph: *mut ffi::AVFilterGraph,
+    src_ctx: *mut ffi::AVFilterContext,
+    sink_ctx: *mut ffi::AVFilterContext,
+    src_w: u32,
+    src_h: u32,
+    dst_w: u32,
+    dst_h: u32,
+    hw_frames_ctx_ptr: usize,
+    color_space: ffi::AVColorSpace,
+    color_range: ffi::AVColorRange,
+}
+
+impl VaapiScaleGraph {
+    #[allow(clippy::too_many_arguments)]
+    unsafe fn new(
+        hw_frames_ctx: *mut ffi::AVBufferRef,
+        pix_fmt: ffi::AVPixelFormat,
+        src_w: u32,
+        src_h: u32,
+        dst_w: u32,
+        dst_h: u32,
+        tb: ffmpeg::Rational,
+        sar: ffi::AVRational,
+        color_space: ffi::AVColorSpace,
+        color_range: ffi::AVColorRange,
+    ) -> std::result::Result<Self, String> {
+        let mut graph = ffi::avfilter_graph_alloc();
+        if graph.is_null() {
+            return Err("avfilter_graph_alloc failed".to_owned());
+        }
+
+        let buf_filter = ffi::avfilter_get_by_name(c"buffer".as_ptr());
+        let scale_filter = ffi::avfilter_get_by_name(c"scale_vaapi".as_ptr());
+        let sink_filter = ffi::avfilter_get_by_name(c"buffersink".as_ptr());
+        if buf_filter.is_null() || scale_filter.is_null() || sink_filter.is_null() {
+            ffi::avfilter_graph_free(&mut graph);
+            return Err(
+                "required libavfilter filters (buffer/scale_vaapi/buffersink) unavailable"
+                    .to_owned(),
+            );
+        }
+
+        let src_ctx = ffi::avfilter_graph_alloc_filter(graph, buf_filter, c"in".as_ptr());
+        if src_ctx.is_null() {
+            ffi::avfilter_graph_free(&mut graph);
+            return Err("avfilter_graph_alloc_filter(buffer) failed".to_owned());
+        }
+
+        let par = ffi::av_buffersrc_parameters_alloc();
+        if par.is_null() {
+            ffi::avfilter_graph_free(&mut graph);
+            return Err("av_buffersrc_parameters_alloc failed".to_owned());
+        }
+        (*par).format = pix_fmt as i32;
+        (*par).width = src_w as i32;
+        (*par).height = src_h as i32;
+        (*par).time_base = ffi::AVRational {
+            num: if tb.numerator() > 0 {
+                tb.numerator()
+            } else {
+                1
+            },
+            den: if tb.denominator() > 0 {
+                tb.denominator()
+            } else {
+                1000
+            },
+        };
+        if sar.num > 0 && sar.den > 0 {
+            (*par).sample_aspect_ratio = sar;
+        }
+        (*par).color_space = color_space;
+        (*par).color_range = color_range;
+        (*par).hw_frames_ctx = hw_frames_ctx;
+        let ret = ffi::av_buffersrc_parameters_set(src_ctx, par);
+        ffi::av_free(par as *mut std::ffi::c_void);
+        if ret < 0 {
+            ffi::avfilter_graph_free(&mut graph);
+            return Err(format!("av_buffersrc_parameters_set failed: {ret}"));
+        }
+
+        let ret = ffi::avfilter_init_str(src_ctx, std::ptr::null());
+        if ret < 0 {
+            ffi::avfilter_graph_free(&mut graph);
+            return Err(format!("avfilter_init_str(buffer) failed: {ret}"));
+        }
+
+        let scale_args = std::ffi::CString::new(format!("w={dst_w}:h={dst_h}:format=nv12"))
+            .map_err(|e| {
+                ffi::avfilter_graph_free(&mut graph);
+                format!("CString failed: {e}")
+            })?;
+        let mut scale_ctx: *mut ffi::AVFilterContext = std::ptr::null_mut();
+        let ret = ffi::avfilter_graph_create_filter(
+            &mut scale_ctx,
+            scale_filter,
+            c"scale".as_ptr(),
+            scale_args.as_ptr(),
+            std::ptr::null_mut(),
+            graph,
+        );
+        if ret < 0 || scale_ctx.is_null() {
+            ffi::avfilter_graph_free(&mut graph);
+            return Err(format!(
+                "avfilter_graph_create_filter(scale_vaapi) failed: {ret}"
+            ));
+        }
+
+        let mut sink_ctx: *mut ffi::AVFilterContext = std::ptr::null_mut();
+        let ret = ffi::avfilter_graph_create_filter(
+            &mut sink_ctx,
+            sink_filter,
+            c"out".as_ptr(),
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+            graph,
+        );
+        if ret < 0 || sink_ctx.is_null() {
+            ffi::avfilter_graph_free(&mut graph);
+            return Err(format!(
+                "avfilter_graph_create_filter(buffersink) failed: {ret}"
+            ));
+        }
+
+        if ffi::avfilter_link(src_ctx, 0, scale_ctx, 0) < 0
+            || ffi::avfilter_link(scale_ctx, 0, sink_ctx, 0) < 0
+            || ffi::avfilter_graph_config(graph, std::ptr::null_mut()) < 0
+        {
+            ffi::avfilter_graph_free(&mut graph);
+            return Err("avfilter link/config for scale_vaapi failed".to_owned());
+        }
+
+        Ok(Self {
+            graph,
+            src_ctx,
+            sink_ctx,
+            src_w,
+            src_h,
+            dst_w,
+            dst_h,
+            hw_frames_ctx_ptr: (*hw_frames_ctx).data as usize,
+            color_space,
+            color_range,
+        })
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn matches(
+        &self,
+        src_w: u32,
+        src_h: u32,
+        dst_w: u32,
+        dst_h: u32,
+        hw_frames_ctx_ptr: usize,
+        color_space: ffi::AVColorSpace,
+        color_range: ffi::AVColorRange,
+    ) -> bool {
+        self.src_w == src_w
+            && self.src_h == src_h
+            && self.dst_w == dst_w
+            && self.dst_h == dst_h
+            && self.hw_frames_ctx_ptr == hw_frames_ctx_ptr
+            && self.color_space == color_space
+            && self.color_range == color_range
+    }
+
+    unsafe fn scale(
+        &mut self,
+        src_hw: &ffmpeg::util::frame::video::Video,
+        dst_hw: &mut ffmpeg::util::frame::video::Video,
+    ) -> std::result::Result<(), i32> {
+        let ret = ffi::av_buffersrc_write_frame(self.src_ctx, src_hw.as_ptr());
+        if ret < 0 {
+            return Err(ret);
+        }
+        ffi::av_frame_unref(dst_hw.as_mut_ptr());
+        let ret = ffi::av_buffersink_get_frame(self.sink_ctx, dst_hw.as_mut_ptr());
+        if ret < 0 {
+            return Err(ret);
+        }
+        Ok(())
+    }
+}
+
+impl Drop for VaapiScaleGraph {
+    fn drop(&mut self) {
+        if !self.graph.is_null() {
+            unsafe {
+                ffi::avfilter_graph_free(&mut self.graph);
             }
         }
     }
@@ -597,13 +964,26 @@ impl MediaBackend for VideoBackend {
         self.stop_signal = Some(Arc::clone(&stop));
         self.window_start = Instant::now();
 
+        nativis_core::frame_trace::init_from_env();
+
         let res_clone = resources.clone();
         std::thread::Builder::new()
             .name(format!("nativis-decode:{}", path_str))
             .spawn(move || decoder_thread(&path_str, tx, stop, res_clone))
             .map_err(|e| MediaError::Open(format!("Failed to spawn decoder thread: {}", e)))?;
 
-        info!("VideoBackend: opened '{}'", source.raw_uri());
+        if let Some(age) = resources.display_bounds_age() {
+            info!(
+                "VideoBackend: opened '{}' (bounds from startup, age={:.1}s)",
+                source.raw_uri(),
+                age.as_secs_f64()
+            );
+        } else {
+            info!(
+                "VideoBackend: opened '{}' (startup bounds unset/unknown)",
+                source.raw_uri()
+            );
+        }
         Ok(())
     }
 
@@ -651,7 +1031,12 @@ impl MediaBackend for VideoBackend {
             self.last_pts = frame_pts;
 
             if frame_pts <= current_pts {
-                selected = Some(f);
+                if let Some(prev) = selected.replace(f) {
+                    if let Some(mut trace) = prev.trace_info {
+                        trace.resource_id = None;
+                        nativis_core::frame_trace::record_decode(trace);
+                    }
+                }
             } else {
                 // Frame is in the future. Keep it for later.
                 self.cached_frame = Some(f);
@@ -672,7 +1057,7 @@ impl MediaBackend for VideoBackend {
 
         self.pending = None;
 
-        if let Some(df) = selected {
+        if let Some(mut df) = selected {
             // Free the PlanarBuffer from the previous tick.
             if let Some(old) = self.last_handle.take() {
                 resources.free(old);
@@ -715,6 +1100,10 @@ impl MediaBackend for VideoBackend {
                 resources.register(Box::new(buf))
             };
             self.last_handle = Some(handle);
+            if let Some(mut trace) = df.trace_info.take() {
+                trace.resource_id = Some(handle.0);
+                nativis_core::frame_trace::record_decode(trace);
+            }
 
             self.pending = Some(Frame::new(handle, width, height, pts, true));
 
@@ -801,6 +1190,229 @@ pub fn determine_decode_mode(
     }
 }
 
+#[derive(Clone, Copy, Default)]
+struct TraceHwPoolInfo {
+    slice_bytes: Option<u64>,
+    pool_bytes: Option<u64>,
+}
+
+unsafe fn emit_stream_trace_metadata(
+    raw: &ffmpeg::util::frame::video::Video,
+    decode_mode: &str,
+    target_w: u32,
+    target_h: u32,
+) -> TraceHwPoolInfo {
+    let avutil_ver = ffmpeg_next::util::version();
+    let avutil_str = format!(
+        "{}.{}.{}",
+        (avutil_ver >> 16) & 0xff,
+        (avutil_ver >> 8) & 0xff,
+        avutil_ver & 0xff
+    );
+    let pix_fmt_name = format!("{:?}", raw.format());
+
+    let hw_frames_ctx = (*raw.as_ptr()).hw_frames_ctx;
+    let mut info_out = TraceHwPoolInfo::default();
+    if !hw_frames_ctx.is_null() && !(*hw_frames_ctx).data.is_null() {
+        let fc = (*hw_frames_ctx).data as *const ffi::AVHWFramesContext;
+        let init_pool = (*fc).initial_pool_size;
+        let pw = (*fc).width.max(0) as u64;
+        let ph = (*fc).height.max(0) as u64;
+        let sw_fmt = (*fc).sw_format;
+        let sw_slice = match sw_fmt {
+            ffi::AVPixelFormat::AV_PIX_FMT_NV12 | ffi::AVPixelFormat::AV_PIX_FMT_YUV420P => {
+                Some((pw * ph * 3) / 2)
+            }
+            ffi::AVPixelFormat::AV_PIX_FMT_P010LE => Some(pw * ph * 3),
+            _ => None,
+        };
+        if let Some(sb) = sw_slice {
+            info_out.slice_bytes = Some(sb);
+            if init_pool > 0 {
+                info_out.pool_bytes = Some(sb * init_pool as u64);
+            }
+        }
+        nativis_core::frame_trace::record_comment(format!(
+            "stream_meta decode_mode={} src={}x{} target={}x{} pix_fmt={} hw_pool_initial_size={} hw_pool_w={} hw_pool_h={} hw_pool_sw_format={:?} ffmpeg_avutil={}",
+            decode_mode,
+            raw.width(),
+            raw.height(),
+            target_w,
+            target_h,
+            pix_fmt_name,
+            init_pool,
+            pw,
+            ph,
+            sw_fmt,
+            avutil_str
+        ));
+    } else {
+        nativis_core::frame_trace::record_comment(format!(
+            "stream_meta decode_mode={} src={}x{} target={}x{} pix_fmt={} hw_pool_initial_size= hw_pool_w= hw_pool_h= hw_pool_sw_format= ffmpeg_avutil={}",
+            decode_mode,
+            raw.width(),
+            raw.height(),
+            target_w,
+            target_h,
+            pix_fmt_name,
+            avutil_str
+        ));
+    }
+
+    #[cfg(target_os = "windows")]
+    if raw.format() == Pixel::from(ffi::AVPixelFormat::AV_PIX_FMT_D3D11) {
+        use windows::Win32::Graphics::Direct3D11::{ID3D11Texture2D, D3D11_TEXTURE2D_DESC};
+        let tex_ptr = (*raw.as_ptr()).data[0] as usize;
+        if tex_ptr != 0 {
+            let tex_ref: &ID3D11Texture2D = std::mem::transmute(&tex_ptr);
+            let mut desc = D3D11_TEXTURE2D_DESC::default();
+            tex_ref.GetDesc(&mut desc);
+            let slice_bytes = match desc.Format.0 {
+                103 | 106 => Some((u64::from(desc.Width) * u64::from(desc.Height) * 3) / 2),
+                104 | 105 => Some(u64::from(desc.Width) * u64::from(desc.Height) * 3),
+                _ => None,
+            };
+            if let Some(sb) = slice_bytes {
+                info_out.slice_bytes = Some(sb);
+                info_out.pool_bytes = Some(sb * u64::from(desc.ArraySize));
+            }
+            nativis_core::frame_trace::record_comment(format!(
+                "d3d11_decoder_tex width={} height={} format={} array_size={} bind_flags=0x{:x} usage={}",
+                desc.Width,
+                desc.Height,
+                desc.Format.0,
+                desc.ArraySize,
+                desc.BindFlags,
+                desc.Usage.0
+            ));
+        }
+    }
+
+    info_out
+}
+
+fn hw_transferred_bytes(frame: &ffmpeg::util::frame::video::Video) -> u64 {
+    let planes = frame.planes();
+    let h = frame.height();
+    let s0 = if planes > 0 {
+        frame.stride(0) as u64
+    } else {
+        0
+    };
+    let s1 = if planes > 1 {
+        frame.stride(1) as u64
+    } else {
+        0
+    };
+    let s2 = if planes > 2 {
+        frame.stride(2) as u64
+    } else {
+        0
+    };
+    s0 * u64::from(h) + (s1 + s2) * u64::from(h.div_ceil(2))
+}
+
+// 4-slot pre-allocated planar buffer pool (4 concurrent frames: last_handle + cached_frame + bounded(1) + decoder)
+struct PlanarSlot {
+    y: Arc<[u8]>,
+    uv: Arc<[u8]>,
+}
+
+struct FilledPlanarSlot {
+    y_plane: Arc<[u8]>,
+    uv_plane: Arc<[u8]>,
+    slot_idx: u32,
+    slot_hit: bool,
+    pre_strong_count: u32,
+}
+
+#[derive(Default)]
+struct PlanarPool {
+    slots: [Option<PlanarSlot>; 4],
+    next_idx: usize,
+    hits: u64,
+    misses: u64,
+}
+
+impl PlanarPool {
+    fn fill_with<F>(
+        &mut self,
+        y_len: usize,
+        uv_len: usize,
+        trace_on: bool,
+        write_planes: F,
+    ) -> Result<FilledPlanarSlot, String>
+    where
+        F: FnOnce(&mut [u8], &mut [u8]) -> Result<(), String>,
+    {
+        let cur_slot_idx = self.next_idx as u32;
+        let slot = &mut self.slots[self.next_idx];
+        let pre_strong_count = if trace_on {
+            slot.as_ref().map_or(0, |s| Arc::strong_count(&s.y) as u32)
+        } else {
+            0
+        };
+
+        if let Some(ref mut s) = slot {
+            if s.y.len() == y_len && s.uv.len() == uv_len {
+                if let (Some(y_mut), Some(uv_mut)) =
+                    (Arc::get_mut(&mut s.y), Arc::get_mut(&mut s.uv))
+                {
+                    write_planes(y_mut, uv_mut)?;
+                    self.next_idx = (self.next_idx + 1) % 4;
+                    self.hits += 1;
+                    return Ok(FilledPlanarSlot {
+                        y_plane: Arc::clone(&s.y),
+                        uv_plane: Arc::clone(&s.uv),
+                        slot_idx: cur_slot_idx,
+                        slot_hit: true,
+                        pre_strong_count,
+                    });
+                }
+            }
+        }
+
+        let mut y_vec = vec![0u8; y_len];
+        let mut uv_vec = vec![0u8; uv_len];
+        write_planes(&mut y_vec, &mut uv_vec)?;
+        let y: Arc<[u8]> = Arc::from(y_vec);
+        let uv: Arc<[u8]> = Arc::from(uv_vec);
+        let y_clone = Arc::clone(&y);
+        let uv_clone = Arc::clone(&uv);
+        *slot = Some(PlanarSlot { y, uv });
+        self.next_idx = (self.next_idx + 1) % 4;
+        self.misses += 1;
+        Ok(FilledPlanarSlot {
+            y_plane: y_clone,
+            uv_plane: uv_clone,
+            slot_idx: cur_slot_idx,
+            slot_hit: false,
+            pre_strong_count,
+        })
+    }
+
+    fn total_bytes(&self) -> u64 {
+        self.slots
+            .iter()
+            .flatten()
+            .map(|s| (s.y.len() + s.uv.len()) as u64)
+            .sum()
+    }
+
+    fn live_frames(&self) -> u32 {
+        self.slots
+            .iter()
+            .flatten()
+            .filter(|s| Arc::strong_count(&s.y) > 1)
+            .count() as u32
+    }
+
+    fn reset_counters(&mut self) {
+        self.hits = 0;
+        self.misses = 0;
+    }
+}
+
 // ── Decoder thread ────────────────────────────────────────────────────────────
 //
 // Owns ALL FFmpeg state. Runs on its own OS thread.
@@ -826,6 +1438,11 @@ fn decoder_thread(
     let mut window_zero_copy_frames: u64 = 0;
     let mut window_readback_frames: u64 = 0;
     let mut thread_window = Instant::now();
+    let metrics_interval: u64 = std::env::var("NATIVIS_METRICS_INTERVAL")
+        .ok()
+        .and_then(|v| v.parse::<u64>().ok())
+        .filter(|&n| n > 0)
+        .unwrap_or(METRICS_INTERVAL);
     let preference = DecodePreference::from_environment();
     let mut allow_hardware = preference != DecodePreference::Software;
     #[cfg_attr(not(target_os = "windows"), allow(unused_variables, unused_mut))]
@@ -1008,21 +1625,34 @@ fn decoder_thread(
         }
 
         let mut raw = ffmpeg::util::frame::video::Video::empty();
+        let mut gpu_scaled_hw = ffmpeg::util::frame::video::Video::empty();
         let mut transferred = ffmpeg::util::frame::video::Video::empty();
         let mut nv12 = ffmpeg::util::frame::video::Video::empty();
-        let mut scaler: Option<(Pixel, u32, u32, Scaler)> = None;
+        let mut scaler: Option<(Pixel, u32, u32, u32, u32, ScaleFlags, Scaler)> = None;
+        let mut vaapi_scaler: Option<VaapiScaleGraph> = None;
+        let mut vaapi_scale_failed = false;
+        #[cfg_attr(not(target_os = "windows"), allow(unused_mut))]
+        let mut d3d11_scale_gate = d3d11_scale::VppFailureStateMachine::default();
+        #[cfg(target_os = "windows")]
+        let mut d3d11_scaler: Option<d3d11_scale::win_vpp::D3D11VideoScaler> = None;
         let mut restart_with_software = false;
 
-        // 4-slot pre-allocated planar buffer pool (4 concurrent frames: last_handle + cached_frame + bounded(1) + decoder)
-        struct PlanarSlot {
-            y: Arc<[u8]>,
-            uv: Arc<[u8]>,
-        }
-        let mut pool: [Option<PlanarSlot>; 4] = [None, None, None, None];
-        let mut pool_idx = 0usize;
-        let mut pool_hits = 0u64;
-        let mut pool_misses = 0u64;
+        let downscale_pref = DownscalePreference::from_environment();
+        let scale_flags = scale_flags_from_environment();
+        let (monitor_bounds, bounds_source) = resolve_target_monitors(&resources);
+        let mut last_decision_src: Option<(u32, u32, bool, bool)> = None;
+        let mut cached_decision: Option<scale::TargetSizeDecision> = None;
+        #[cfg(target_os = "windows")]
+        let mut logged_zero_copy_downscale = false;
+        let mut logged_gpu_fallback = false;
+
+        let mut planar_pool = PlanarPool::default();
         let mut logged_non_nv12 = false;
+        let mut trace_frame_idx: u64 = 0;
+        let mut trace_meta_emitted = false;
+        let mut trace_hw_pool = TraceHwPoolInfo::default();
+        #[cfg(target_os = "windows")]
+        let active_zero_copy_frames = Arc::new(std::sync::atomic::AtomicUsize::new(0));
 
         'loop_playback: loop {
             if stop.load(Ordering::Acquire) {
@@ -1044,7 +1674,34 @@ fn decoder_thread(
 
                 while decoder.receive_frame(&mut raw).is_ok() {
                     let t_decode_done = Instant::now();
+                    let trace_on = nativis_core::frame_trace::is_enabled();
+                    let t_decode_done_ticks = if trace_on {
+                        nativis_core::frame_trace::now_ticks()
+                    } else {
+                        0
+                    };
                     let raw_pts = raw.pts().unwrap_or(0);
+                    let cur_trace_idx = trace_frame_idx;
+                    if trace_on {
+                        trace_frame_idx = trace_frame_idx.wrapping_add(1);
+                        if !trace_meta_emitted {
+                            let target_preview = scale::compute_target_size(
+                                raw.width(),
+                                raw.height(),
+                                &monitor_bounds,
+                                scale::TargetSizeMode::Cover,
+                            );
+                            trace_hw_pool = unsafe {
+                                emit_stream_trace_metadata(
+                                    &raw,
+                                    decoder_mode,
+                                    target_preview.width,
+                                    target_preview.height,
+                                )
+                            };
+                            trace_meta_emitted = true;
+                        }
+                    }
 
                     // Zero-Copy Direct3D 11 VRAM Texture Path (Phase 1)
                     #[cfg(target_os = "windows")]
@@ -1054,22 +1711,71 @@ fn decoder_thread(
                         {
                             let current_gpu = resources.gpu_device();
                             if current_gpu.map_or(0, |g| g.generation) == state.generation {
+                                if !logged_zero_copy_downscale {
+                                    info!(
+                                        "[NATIVIS VIDEO] no downscale (d3d11va+zero_copy bypasses CPU readback/swscale, source={}x{})",
+                                        raw.width(),
+                                        raw.height()
+                                    );
+                                    logged_zero_copy_downscale = true;
+                                }
                                 let cloned_frame = unsafe { ffi::av_frame_clone(raw.as_ptr()) };
                                 if !cloned_frame.is_null() {
-                                    struct AvFrameKeeper(*mut ffi::AVFrame);
+                                    struct AvFrameKeeper {
+                                        frame: *mut ffi::AVFrame,
+                                        live_counter: Arc<std::sync::atomic::AtomicUsize>,
+                                    }
                                     impl Drop for AvFrameKeeper {
                                         fn drop(&mut self) {
-                                            unsafe { ffi::av_frame_free(&mut self.0) };
+                                            self.live_counter.fetch_sub(1, Ordering::Relaxed);
+                                            unsafe { ffi::av_frame_free(&mut self.frame) };
                                         }
                                     }
                                     unsafe impl Send for AvFrameKeeper {}
                                     unsafe impl Sync for AvFrameKeeper {}
 
-                                    let keeper = Arc::new(AvFrameKeeper(cloned_frame));
+                                    active_zero_copy_frames.fetch_add(1, Ordering::Relaxed);
+                                    let keeper = Arc::new(AvFrameKeeper {
+                                        frame: cloned_frame,
+                                        live_counter: Arc::clone(&active_zero_copy_frames),
+                                    });
                                     // AVFrame.data[0] holds ID3D11Texture2D*; data[1] holds array slice index cast from intptr_t
                                     let tex_ptr = unsafe { (*cloned_frame).data[0] as usize };
                                     let sub_idx =
                                         unsafe { (*cloned_frame).data[1] as usize as u32 };
+
+                                    let trace_info = if trace_on {
+                                        let pts_us = if tb.denominator() > 0 {
+                                            ((raw_pts as i128)
+                                                * (tb.numerator() as i128)
+                                                * 1_000_000
+                                                / (tb.denominator() as i128))
+                                                as i64
+                                        } else {
+                                            0
+                                        };
+                                        Some(nativis_core::frame_trace::DecodeTraceData {
+                                            frame_idx: cur_trace_idx,
+                                            pts_us,
+                                            resource_id: None,
+                                            t_decode_done_ticks,
+                                            t_transfer_done_ticks: t_decode_done_ticks,
+                                            decoder_slice_idx: Some(sub_idx),
+                                            decoder_slice_bytes: trace_hw_pool.slice_bytes,
+                                            decoder_pool_bytes: trace_hw_pool.pool_bytes,
+                                            transfer_buf_bytes: 0,
+                                            slot_idx: None,
+                                            slot_hit: None,
+                                            slot_strong_count: None,
+                                            slot_bytes: 0,
+                                            pool_total_bytes: 0,
+                                            live_frames: active_zero_copy_frames
+                                                .load(Ordering::Relaxed)
+                                                as u32,
+                                        })
+                                    } else {
+                                        None
+                                    };
 
                                     let df = DecodedFrame {
                                         width: raw.width(),
@@ -1088,6 +1794,7 @@ fn decoder_thread(
                                             generation: state.generation,
                                             frame_ref: Some(keeper),
                                         })),
+                                        trace_info,
                                     };
 
                                     let decode_us =
@@ -1096,7 +1803,7 @@ fn decoder_thread(
                                     window_zero_copy_frames += 1;
                                     decode_count += 1;
 
-                                    if decode_count.is_multiple_of(METRICS_INTERVAL) {
+                                    if decode_count.is_multiple_of(metrics_interval) {
                                         let elapsed_s = thread_window.elapsed().as_secs_f64();
                                         let fps = decode_count as f64 / elapsed_s.max(0.001);
                                         let avg_dec = total_decode_us / decode_count.max(1);
@@ -1109,8 +1816,8 @@ fn decoder_thread(
                                             hardware.as_ref().map(|s| s.device_name),
                                         );
                                         info!(
-                                        "[NATIVIS DECODE] mode={} decode_fps={:.1} zero_copy_frames={} readback_frames={} avg_decode_us={}µs avg_transfer_us={}µs avg_scale_us={}µs avg_copy_us={}µs pool_hits={} pool_misses={}",
-                                        active_mode, fps, window_zero_copy_frames, window_readback_frames, avg_dec, avg_xfer, avg_scl, avg_copy, pool_hits, pool_misses
+                                        "[NATIVIS DECODE] mode={} target={}x{} downscale=off(zero_copy) decode_fps={:.1} zero_copy_frames={} readback_frames={} avg_decode_us={}µs avg_transfer_us={}µs avg_scale_us={}µs avg_copy_us={}µs pool_hits={} pool_misses={}",
+                                        active_mode, raw.width(), raw.height(), fps, window_zero_copy_frames, window_readback_frames, avg_dec, avg_xfer, avg_scl, avg_copy, planar_pool.hits, planar_pool.misses
                                     );
                                         decode_count = 0;
                                         total_decode_us = 0;
@@ -1119,8 +1826,7 @@ fn decoder_thread(
                                         total_copy_us = 0;
                                         window_zero_copy_frames = 0;
                                         window_readback_frames = 0;
-                                        pool_hits = 0;
-                                        pool_misses = 0;
+                                        planar_pool.reset_counters();
                                         thread_window = Instant::now();
                                     }
 
@@ -1147,27 +1853,302 @@ fn decoder_thread(
                         }
                     }
 
+                    struct DirectSlotFill {
+                        y_plane: Arc<[u8]>,
+                        uv_plane: Arc<[u8]>,
+                        width: u32,
+                        height: u32,
+                        slot_idx: u32,
+                        slot_hit: bool,
+                        strong_count: u32,
+                        copy_done: Instant,
+                    }
+
+                    let mut gpu_downscaled = false;
+                    let mut t_gpu_scale_done = t_decode_done;
+                    let mut did_hw_transfer = false;
+                    #[cfg_attr(not(target_os = "windows"), allow(unused_mut))]
+                    let mut direct_slot_fill: Option<DirectSlotFill> = None;
+
                     let source = if let Some(state) = hardware.as_ref() {
                         if raw.format() == Pixel::from(state.pixel_format) {
-                            unsafe {
-                                ffi::av_frame_unref(transferred.as_mut_ptr());
-                                if ffi::av_hwframe_transfer_data(
-                                    transferred.as_mut_ptr(),
-                                    raw.as_ptr(),
-                                    0,
-                                ) < 0
-                                {
-                                    if preference == DecodePreference::Auto {
-                                        warn!("[NATIVIS DECODE] hardware frame transfer failed; restarting with software decode");
-                                        allow_hardware = false;
-                                        restart_with_software = true;
-                                        break 'packets;
+                            if downscale_pref == DownscalePreference::Gpu
+                                && state.device_name == "vaapi"
+                                && !vaapi_scale_failed
+                            {
+                                let raw_w = raw.width();
+                                let raw_h = raw.height();
+                                let hw_frames_ctx = unsafe { (*raw.as_ptr()).hw_frames_ctx };
+                                let hw_frames_data = if hw_frames_ctx.is_null() {
+                                    0
+                                } else {
+                                    unsafe { (*hw_frames_ctx).data as usize }
+                                };
+                                let frame_sar = unsafe { (*raw.as_ptr()).sample_aspect_ratio };
+                                let frame_csp = unsafe { (*raw.as_ptr()).colorspace };
+                                let frame_range = unsafe { (*raw.as_ptr()).color_range };
+                                let gpu_decision = scale::compute_target_size(
+                                    raw_w,
+                                    raw_h,
+                                    &monitor_bounds,
+                                    scale::TargetSizeMode::Cover,
+                                );
+                                if gpu_decision.should_downscale && hw_frames_data != 0 {
+                                    let needs_new = vaapi_scaler.as_ref().is_none_or(|g| {
+                                        !g.matches(
+                                            raw_w,
+                                            raw_h,
+                                            gpu_decision.width,
+                                            gpu_decision.height,
+                                            hw_frames_data,
+                                            frame_csp,
+                                            frame_range,
+                                        )
+                                    });
+                                    if needs_new {
+                                        match unsafe {
+                                            VaapiScaleGraph::new(
+                                                hw_frames_ctx,
+                                                state.pixel_format,
+                                                raw_w,
+                                                raw_h,
+                                                gpu_decision.width,
+                                                gpu_decision.height,
+                                                tb,
+                                                frame_sar,
+                                                frame_csp,
+                                                frame_range,
+                                            )
+                                        } {
+                                            Ok(g) => {
+                                                info!(
+                                                    "[NATIVIS VIDEO] GPU scale_vaapi initialized: {}x{} -> {}x{} nv12 (bounds={}, reason={:?})",
+                                                    raw_w,
+                                                    raw_h,
+                                                    gpu_decision.width,
+                                                    gpu_decision.height,
+                                                    bounds_source,
+                                                    gpu_decision.reason
+                                                );
+                                                vaapi_scaler = Some(g);
+                                            }
+                                            Err(err) => {
+                                                warn!(
+                                                    "[NATIVIS VIDEO] GPU scale_vaapi init failed ({}); disabling GPU downscale for this stream",
+                                                    err
+                                                );
+                                                vaapi_scaler = None;
+                                                vaapi_scale_failed = true;
+                                            }
+                                        }
                                     }
-                                    error!("[NATIVIS DECODE] hardware frame transfer failed");
-                                    break 'outer;
+                                    if let Some(graph) = vaapi_scaler.as_mut() {
+                                        match unsafe { graph.scale(&raw, &mut gpu_scaled_hw) } {
+                                            Ok(()) => {
+                                                gpu_downscaled = true;
+                                            }
+                                            Err(code) => {
+                                                warn!(
+                                                    "[NATIVIS VIDEO] GPU scale_vaapi frame failed (code={}); falling back to unscaled VAAPI readback",
+                                                    code
+                                                );
+                                                vaapi_scaler = None;
+                                                vaapi_scale_failed = true;
+                                            }
+                                        }
+                                    }
+                                    t_gpu_scale_done = Instant::now();
                                 }
                             }
-                            &transferred
+
+                            #[cfg(target_os = "windows")]
+                            if downscale_pref == DownscalePreference::Gpu
+                                && state.device_name == "d3d11va"
+                                && !state.is_shared_device
+                                && d3d11_scale_gate.is_active()
+                            {
+                                let raw_w = raw.width();
+                                let raw_h = raw.height();
+                                let gpu_decision = scale::compute_target_size(
+                                    raw_w,
+                                    raw_h,
+                                    &monitor_bounds,
+                                    scale::TargetSizeMode::Cover,
+                                );
+                                if gpu_decision.should_downscale {
+                                    let hw_frames_ctx = unsafe { (*raw.as_ptr()).hw_frames_ctx };
+                                    let hw_frames_data = if hw_frames_ctx.is_null() {
+                                        0
+                                    } else {
+                                        unsafe { (*hw_frames_ctx).data as usize }
+                                    };
+                                    if hw_frames_data != 0 {
+                                        let current_gen =
+                                            resources.gpu_device().map_or(0, |g| g.generation);
+                                        match unsafe {
+                                            d3d11_scale::win_vpp::D3D11VideoScaler::inspect_input_format(
+                                                raw.as_ptr(),
+                                            )
+                                        } {
+                                            Ok(in_fmt) => {
+                                                let needs_new =
+                                                    d3d11_scaler.as_ref().is_none_or(|s| {
+                                                        !s.matches(
+                                                            raw_w,
+                                                            raw_h,
+                                                            gpu_decision.width,
+                                                            gpu_decision.height,
+                                                            in_fmt,
+                                                            hw_frames_data,
+                                                            current_gen,
+                                                        )
+                                                    });
+                                                if needs_new {
+                                                    let reason_str = format!(
+                                                        "{:?}, bounds={}",
+                                                        gpu_decision.reason, bounds_source
+                                                    );
+                                                    match unsafe {
+                                                        d3d11_scale::win_vpp::D3D11VideoScaler::new(
+                                                            raw.as_ptr(),
+                                                            raw_w,
+                                                            raw_h,
+                                                            gpu_decision.width,
+                                                            gpu_decision.height,
+                                                            current_gen,
+                                                            &reason_str,
+                                                        )
+                                                    } {
+                                                        Ok(s) => {
+                                                            d3d11_scaler = Some(s);
+                                                        }
+                                                        Err(err) => {
+                                                            d3d11_scaler = None;
+                                                            if d3d11_scale_gate
+                                                                .record_failure(err.to_string())
+                                                            {
+                                                                warn!(
+                                                                    "[NATIVIS VIDEO] d3d11 video processor {}; falling back to unscaled D3D11VA readback for this stream",
+                                                                    err
+                                                                );
+                                                            }
+                                                        }
+                                                    }
+                                                }
+                                            }
+                                            Err(err) => {
+                                                d3d11_scaler = None;
+                                                if d3d11_scale_gate.record_failure(err.to_string())
+                                                {
+                                                    warn!(
+                                                        "[NATIVIS VIDEO] d3d11 video processor {}; falling back to unscaled D3D11VA readback for this stream",
+                                                        err
+                                                    );
+                                                }
+                                            }
+                                        }
+
+                                        if let Some(vpp) = d3d11_scaler.as_mut() {
+                                            let frame_csp = unsafe { (*raw.as_ptr()).colorspace };
+                                            let frame_range =
+                                                unsafe { (*raw.as_ptr()).color_range };
+                                            let is_bt709 = frame_csp
+                                                == ffmpeg::ffi::AVColorSpace::AVCOL_SPC_BT709;
+                                            let is_full_range = frame_range
+                                                == ffmpeg::ffi::AVColorRange::AVCOL_RANGE_JPEG;
+
+                                            let mut filled: Option<(FilledPlanarSlot, u32, u32)> =
+                                                None;
+                                            match unsafe {
+                                                vpp.scale_and_map(
+                                                    raw.as_ptr(),
+                                                    is_bt709,
+                                                    is_full_range,
+                                                    |mapped, pitch, dst_w, dst_h| {
+                                                        let y_len =
+                                                            (dst_w as usize) * (dst_h as usize);
+                                                        let uv_len = (dst_w as usize)
+                                                            * (dst_h.div_ceil(2) as usize);
+                                                        let slot_res = planar_pool.fill_with(
+                                                            y_len,
+                                                            uv_len,
+                                                            trace_on,
+                                                            |y_buf, uv_buf| {
+                                                                d3d11_scale::copy_nv12_mapped_planes(
+                                                                    mapped, pitch, dst_w, dst_h,
+                                                                    y_buf, uv_buf,
+                                                                )
+                                                            },
+                                                        )?;
+                                                        filled = Some((slot_res, dst_w, dst_h));
+                                                        Ok(())
+                                                    },
+                                                )
+                                            } {
+                                                Ok(blt_done) => {
+                                                    if let Some((slot_res, width, height)) = filled
+                                                    {
+                                                        t_gpu_scale_done = blt_done;
+                                                        gpu_downscaled = true;
+                                                        did_hw_transfer = true;
+                                                        direct_slot_fill = Some(DirectSlotFill {
+                                                            y_plane: slot_res.y_plane,
+                                                            uv_plane: slot_res.uv_plane,
+                                                            width,
+                                                            height,
+                                                            slot_idx: slot_res.slot_idx,
+                                                            slot_hit: slot_res.slot_hit,
+                                                            strong_count: slot_res.pre_strong_count,
+                                                            copy_done: Instant::now(),
+                                                        });
+                                                    }
+                                                }
+                                                Err(err) => {
+                                                    d3d11_scaler = None;
+                                                    if d3d11_scale_gate
+                                                        .record_failure(err.to_string())
+                                                    {
+                                                        warn!(
+                                                            "[NATIVIS VIDEO] d3d11 video processor {}; falling back to unscaled D3D11VA readback for this stream",
+                                                            err
+                                                        );
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+
+                            if direct_slot_fill.is_some() {
+                                &raw
+                            } else {
+                                unsafe {
+                                    let transfer_src_ptr = if gpu_downscaled {
+                                        gpu_scaled_hw.as_ptr()
+                                    } else {
+                                        raw.as_ptr()
+                                    };
+                                    ffi::av_frame_unref(transferred.as_mut_ptr());
+                                    if ffi::av_hwframe_transfer_data(
+                                        transferred.as_mut_ptr(),
+                                        transfer_src_ptr,
+                                        0,
+                                    ) < 0
+                                    {
+                                        if preference == DecodePreference::Auto {
+                                            warn!("[NATIVIS DECODE] hardware frame transfer failed; restarting with software decode");
+                                            allow_hardware = false;
+                                            restart_with_software = true;
+                                            break 'packets;
+                                        }
+                                        error!("[NATIVIS DECODE] hardware frame transfer failed");
+                                        break 'outer;
+                                    }
+                                }
+                                did_hw_transfer = true;
+                                &transferred
+                            }
                         } else {
                             &raw
                         }
@@ -1175,143 +2156,321 @@ fn decoder_thread(
                         &raw
                     };
                     let t_transfer_done = Instant::now();
+                    let t_transfer_done_ticks = if trace_on {
+                        if did_hw_transfer {
+                            nativis_core::frame_trace::now_ticks()
+                        } else {
+                            t_decode_done_ticks
+                        }
+                    } else {
+                        0
+                    };
+                    let trace_transfer_bytes =
+                        if trace_on && did_hw_transfer && direct_slot_fill.is_none() {
+                            hw_transferred_bytes(source)
+                        } else {
+                            0
+                        };
 
-                    let source_format = source.format();
-                    let source_width = source.width();
-                    let source_height = source.height();
+                    let (source_format, source_width, source_height) =
+                        if let Some(ref fill) = direct_slot_fill {
+                            (Pixel::NV12, fill.width, fill.height)
+                        } else {
+                            (source.format(), source.width(), source.height())
+                        };
                     if source_width == 0 || source_height == 0 {
                         continue;
                     }
 
-                    let mut scale_done = t_transfer_done;
-                    let (y_stride, uv_stride, y_src, uv_src) = if source_format == Pixel::NV12 {
-                        (
-                            source.stride(0) as u32,
-                            source.stride(1) as u32,
-                            source.data(0),
-                            source.data(1),
-                        )
-                    } else {
-                        let needs_scaler =
-                            scaler.as_ref().is_none_or(|(format, width, height, _)| {
-                                *format != source_format
-                                    || *width != source_width
-                                    || *height != source_height
-                            });
-                        if needs_scaler {
-                            if !logged_non_nv12 {
-                                info!("[NATIVIS DECODE] Source format {:?} is 10-bit / non-NV12; converting via CPU swscale", source_format);
-                                logged_non_nv12 = true;
-                            }
-                            let Ok(next_scaler) = Scaler::get(
-                                source_format,
-                                source_width,
-                                source_height,
-                                Pixel::NV12,
-                                source_width,
-                                source_height,
-                                ScaleFlags::BILINEAR,
-                            ) else {
-                                warn!(
-                                    ?source_format,
-                                    "[NATIVIS DECODE] scaler setup failed; dropping frame"
-                                );
-                                continue;
-                            };
-                            scaler =
-                                Some((source_format, source_width, source_height, next_scaler));
+                    let gpu_scale_failed = vaapi_scale_failed || !d3d11_scale_gate.is_active();
+                    let is_nv12_source = source_format == Pixel::NV12;
+                    let effective_downscale_pref =
+                        resolve_effective_downscale_pref(downscale_pref, gpu_downscaled);
+                    let cpu_downscale_allowed = should_enable_cpu_downscale(
+                        effective_downscale_pref,
+                        hardware.as_ref().map(|s| s.device_name),
+                        is_nv12_source,
+                    );
+
+                    let decision = if gpu_downscaled {
+                        scale::TargetSizeDecision {
+                            width: source_width,
+                            height: source_height,
+                            should_downscale: false,
+                            reason: scale::DownscaleDecisionReason::Downscaled,
                         }
-                        if nv12.format() != Pixel::NV12
-                            || nv12.width() != source_width
-                            || nv12.height() != source_height
+                    } else if last_decision_src
+                        == Some((
+                            source_width,
+                            source_height,
+                            cpu_downscale_allowed,
+                            gpu_scale_failed,
+                        ))
+                    {
+                        cached_decision.unwrap()
+                    } else {
+                        let raw_decision = scale::compute_target_size(
+                            source_width,
+                            source_height,
+                            &monitor_bounds,
+                            scale::TargetSizeMode::Cover,
+                        );
+                        if downscale_pref == DownscalePreference::Gpu
+                            && !logged_gpu_fallback
+                            && raw_decision.should_downscale
                         {
-                            nv12 = ffmpeg::util::frame::video::Video::new(
-                                Pixel::NV12,
+                            let fallback_why = if hardware.is_none() {
+                                "software decode does not support GPU video processor scaling"
+                            } else if gpu_scale_failed {
+                                "GPU scaler failed"
+                            } else if hardware.as_ref().is_some_and(|s| {
+                                s.device_name != "vaapi" && s.device_name != "d3d11va"
+                            }) {
+                                "decode backend does not support GPU scaling"
+                            } else {
+                                "hw_frames_ctx unavailable"
+                            };
+                            info!(
+                                "[NATIVIS VIDEO] NATIVIS_VIDEO_DOWNSCALE=gpu fell back to auto policy ({}, mode={}, cpu_downscale={})",
+                                fallback_why,
+                                decoder_mode,
+                                if cpu_downscale_allowed { "enabled" } else { "disabled" }
+                            );
+                            logged_gpu_fallback = true;
+                        }
+                        let d = if cpu_downscale_allowed {
+                            raw_decision
+                        } else {
+                            scale::TargetSizeDecision {
+                                width: source_width,
+                                height: source_height,
+                                should_downscale: false,
+                                reason: raw_decision.reason,
+                            }
+                        };
+                        if d.should_downscale {
+                            info!(
+                                "[NATIVIS VIDEO] downscale: source {}x{} -> target {}x{} (reason={:?}, bounds={}, mode={}, downscale={}, flags={:?})",
                                 source_width,
                                 source_height,
+                                d.width,
+                                d.height,
+                                d.reason,
+                                bounds_source,
+                                decoder_mode,
+                                effective_downscale_pref.as_str(),
+                                scale_flags
+                            );
+                        } else {
+                            let reason_label = no_downscale_reason_label(
+                                downscale_pref,
+                                cpu_downscale_allowed,
+                                raw_decision,
+                                gpu_scale_failed,
+                            );
+                            info!(
+                                "[NATIVIS VIDEO] no downscale ({}, source={}x{}, mode={}, downscale={})",
+                                reason_label,
+                                source_width,
+                                source_height,
+                                decoder_mode,
+                                downscale_pref.as_str()
                             );
                         }
-                        if scaler.as_mut().unwrap().3.run(source, &mut nv12).is_err() {
-                            continue;
-                        }
-                        scale_done = Instant::now();
+                        last_decision_src = Some((
+                            source_width,
+                            source_height,
+                            cpu_downscale_allowed,
+                            gpu_scale_failed,
+                        ));
+                        cached_decision = Some(d);
+                        d
+                    };
+
+                    let out_width = decision.width;
+                    let out_height = decision.height;
+
+                    let mut scale_done = t_transfer_done;
+                    let (
+                        y_stride,
+                        uv_stride,
+                        y_plane,
+                        uv_plane,
+                        cur_slot_idx,
+                        slot_hit_flag,
+                        pre_strong_count,
+                        copy_done,
+                    ) = if let Some(fill) = direct_slot_fill {
                         (
-                            nv12.stride(0) as u32,
-                            nv12.stride(1) as u32,
-                            nv12.data(0),
-                            nv12.data(1),
+                            fill.width,
+                            fill.width,
+                            fill.y_plane,
+                            fill.uv_plane,
+                            fill.slot_idx,
+                            fill.slot_hit,
+                            fill.strong_count,
+                            fill.copy_done,
+                        )
+                    } else {
+                        let needs_swscale =
+                            source_format != Pixel::NV12 || decision.should_downscale;
+                        let (y_stride, uv_stride, y_src, uv_src) = if !needs_swscale {
+                            (
+                                source.stride(0) as u32,
+                                source.stride(1) as u32,
+                                source.data(0),
+                                source.data(1),
+                            )
+                        } else {
+                            let needs_scaler =
+                                scaler
+                                    .as_ref()
+                                    .is_none_or(|(format, sw, sh, dw, dh, flags, _)| {
+                                        *format != source_format
+                                            || *sw != source_width
+                                            || *sh != source_height
+                                            || *dw != out_width
+                                            || *dh != out_height
+                                            || *flags != scale_flags
+                                    });
+                            if needs_scaler {
+                                if source_format != Pixel::NV12 && !logged_non_nv12 {
+                                    info!(
+                                            "[NATIVIS DECODE] Source format {:?} is 10-bit / non-NV12; converting via CPU swscale to {}x{} NV12",
+                                            source_format, out_width, out_height
+                                        );
+                                    logged_non_nv12 = true;
+                                }
+                                let Ok(next_scaler) = Scaler::get(
+                                    source_format,
+                                    source_width,
+                                    source_height,
+                                    Pixel::NV12,
+                                    out_width,
+                                    out_height,
+                                    scale_flags,
+                                ) else {
+                                    warn!(
+                                        ?source_format,
+                                        src = %format!("{}x{}", source_width, source_height),
+                                        dst = %format!("{}x{}", out_width, out_height),
+                                        "[NATIVIS DECODE] scaler setup failed; dropping frame"
+                                    );
+                                    continue;
+                                };
+                                scaler = Some((
+                                    source_format,
+                                    source_width,
+                                    source_height,
+                                    out_width,
+                                    out_height,
+                                    scale_flags,
+                                    next_scaler,
+                                ));
+                            }
+                            if nv12.format() != Pixel::NV12
+                                || nv12.width() != out_width
+                                || nv12.height() != out_height
+                            {
+                                nv12 = ffmpeg::util::frame::video::Video::new(
+                                    Pixel::NV12,
+                                    out_width,
+                                    out_height,
+                                );
+                            }
+                            if scaler.as_mut().unwrap().6.run(source, &mut nv12).is_err() {
+                                continue;
+                            }
+                            scale_done = Instant::now();
+                            (
+                                nv12.stride(0) as u32,
+                                nv12.stride(1) as u32,
+                                nv12.data(0),
+                                nv12.data(1),
+                            )
+                        };
+
+                        // Readback Architecture & Memory Model:
+                        // - Copy #1: GPU VRAM -> host memory via av_hwframe_transfer_data.
+                        // - Copy #2: FFmpeg AVFrame buffers -> 4-slot pre-allocated planar buffer pool (copy_from_slice).
+                        // - Copy #3: Host memory -> GPU staging/texture in sink via D3D11_MAP_WRITE_DISCARD.
+                        let Ok(slot_res) = planar_pool.fill_with(
+                            y_src.len(),
+                            uv_src.len(),
+                            trace_on,
+                            |y_buf, uv_buf| {
+                                y_buf.copy_from_slice(y_src);
+                                uv_buf.copy_from_slice(uv_src);
+                                Ok(())
+                            },
+                        ) else {
+                            continue;
+                        };
+                        (
+                            y_stride,
+                            uv_stride,
+                            slot_res.y_plane,
+                            slot_res.uv_plane,
+                            slot_res.slot_idx,
+                            slot_res.slot_hit,
+                            slot_res.pre_strong_count,
+                            Instant::now(),
                         )
                     };
 
-                    // Readback Architecture & Memory Model:
-                    // - Copy #1: GPU VRAM -> host memory via av_hwframe_transfer_data.
-                    // - Copy #2: FFmpeg AVFrame buffers -> 3-slot pre-allocated planar buffer pool (copy_from_slice).
-                    //   NOTE (R6b): The earlier comment claiming this copy "cannot be avoided without
-                    //   exposing AVBufferRef/AVFrame across the plugin ABI (D3)" was INCORRECT. It is
-                    //   possible to wrap a pool slot with av_buffer_create and pass it as the dst->buf[0]
-                    //   to av_hwframe_transfer_data, letting the driver write directly into the pool —
-                    //   all within this plugin, no FFmpeg types cross the ABI. That would eliminate Copy #2.
-                    //   The current copy_from_slice approach is kept for simplicity and because
-                    //   av_hwframe_transfer_data layout guarantees vary by driver (planar vs semi-planar
-                    //   strides differ across VAAPI drivers). The copy also allows pool slots to use a
-                    //   canonical stride (width, no padding), which the sink and consumer both expect.
-                    //   If profiling shows Copy #2 is a bottleneck, revisit with av_buffer_create wrapping.
-                    // - Pool Hit Guarantees: At most 1 frame is held by VideoBackend::last_handle,
-                    //   1 frame in cached_frame (lookahead), 1 frame in crossbeam bounded(1) channel,
-                    //   and 1 frame being populated by decoder = 4 concurrent frames.
-                    //   With 4 slots in the ring, slot recycling observes strong_count == 1 after warmup,
-                    //   eliminating steady-state pool_misses (which were 300/300 with 3 slots).
-                    // - Copy #3: Host memory -> GPU staging/texture in sink via D3D11_MAP_WRITE_DISCARD.
-                    let (y_plane, uv_plane) = {
-                        let slot = &mut pool[pool_idx];
-                        pool_idx = (pool_idx + 1) % 4;
-
-                        let reusable = match slot {
-                            Some(ref mut s)
-                                if s.y.len() == y_src.len() && s.uv.len() == uv_src.len() =>
-                            {
-                                if let (Some(y_mut), Some(uv_mut)) =
-                                    (Arc::get_mut(&mut s.y), Arc::get_mut(&mut s.uv))
-                                {
-                                    y_mut.copy_from_slice(y_src);
-                                    uv_mut.copy_from_slice(uv_src);
-                                    true
-                                } else {
-                                    false
-                                }
-                            }
-                            _ => false,
-                        };
-
-                        if reusable {
-                            pool_hits += 1;
-                            let s = slot.as_ref().unwrap();
-                            (Arc::clone(&s.y), Arc::clone(&s.uv))
+                    let trace_info = if trace_on {
+                        let pts_us = if tb.denominator() > 0 {
+                            ((raw_pts as i128) * (tb.numerator() as i128) * 1_000_000
+                                / (tb.denominator() as i128)) as i64
                         } else {
-                            pool_misses += 1;
-                            let y: Arc<[u8]> = Arc::from(y_src);
-                            let uv: Arc<[u8]> = Arc::from(uv_src);
-                            let y_clone = Arc::clone(&y);
-                            let uv_clone = Arc::clone(&uv);
-                            *slot = Some(PlanarSlot { y, uv });
-                            (y_clone, uv_clone)
-                        }
+                            0
+                        };
+                        let slot_bytes = (y_plane.len() + uv_plane.len()) as u64;
+                        let pool_total_bytes = planar_pool.total_bytes();
+                        let live_pool_frames = planar_pool.live_frames();
+                        let decoder_slice_idx =
+                            if raw.format() == Pixel::from(ffi::AVPixelFormat::AV_PIX_FMT_D3D11) {
+                                Some(unsafe { (*raw.as_ptr()).data[1] as usize as u32 })
+                            } else {
+                                None
+                            };
+                        Some(nativis_core::frame_trace::DecodeTraceData {
+                            frame_idx: cur_trace_idx,
+                            pts_us,
+                            resource_id: None,
+                            t_decode_done_ticks,
+                            t_transfer_done_ticks,
+                            decoder_slice_idx,
+                            decoder_slice_bytes: trace_hw_pool.slice_bytes,
+                            decoder_pool_bytes: trace_hw_pool.pool_bytes,
+                            transfer_buf_bytes: trace_transfer_bytes,
+                            slot_idx: Some(cur_slot_idx),
+                            slot_hit: Some(slot_hit_flag),
+                            slot_strong_count: Some(pre_strong_count),
+                            slot_bytes,
+                            pool_total_bytes,
+                            live_frames: live_pool_frames,
+                        })
+                    } else {
+                        None
                     };
-                    let copy_done = Instant::now();
 
                     let decode_us = t_decode_done.duration_since(t0).as_micros() as u64;
+                    let gpu_scale_us =
+                        t_gpu_scale_done.duration_since(t_decode_done).as_micros() as u64;
                     let transfer_us =
-                        t_transfer_done.duration_since(t_decode_done).as_micros() as u64;
-                    let scale_us = scale_done.duration_since(t_transfer_done).as_micros() as u64;
+                        t_transfer_done.duration_since(t_gpu_scale_done).as_micros() as u64;
+                    let scale_us = gpu_scale_us
+                        + scale_done.duration_since(t_transfer_done).as_micros() as u64;
                     let copy_us = copy_done.duration_since(scale_done).as_micros() as u64;
 
                     // PENTING: stride SEBENARNYA dari FFmpeg, bukan diasumsikan width*N.
                     // FFmpeg sering align ke 32 byte untuk SIMD, jadi stride >= width.
-                    let chroma_h = source_height.div_ceil(2);
+                    let chroma_h = out_height.div_ceil(2);
 
                     let df = DecodedFrame {
-                        width: source_width,
-                        height: source_height,
+                        width: out_width,
+                        height: out_height,
                         pts: raw_pts,
                         time_base_num: tb.numerator(),
                         time_base_den: tb.denominator(),
@@ -1321,6 +2480,7 @@ fn decoder_thread(
                         uv_stride,
                         chroma_height: chroma_h,
                         d3d11_texture: None,
+                        trace_info,
                     };
 
                     total_decode_us += decode_us;
@@ -1330,7 +2490,7 @@ fn decoder_thread(
                     window_readback_frames += 1;
                     decode_count += 1;
 
-                    if decode_count.is_multiple_of(METRICS_INTERVAL) {
+                    if decode_count.is_multiple_of(metrics_interval) {
                         let elapsed_s = thread_window.elapsed().as_secs_f64();
                         let fps = decode_count as f64 / elapsed_s.max(0.001);
                         let avg_dec = total_decode_us / decode_count.max(1);
@@ -1342,11 +2502,18 @@ fn decoder_thread(
                             window_readback_frames,
                             hardware.as_ref().map(|s| s.device_name),
                         );
+                        let downscale_state = if gpu_downscaled {
+                            "gpu"
+                        } else if decision.should_downscale {
+                            effective_downscale_pref.as_str()
+                        } else {
+                            "none"
+                        };
                         info!(
-                        "[NATIVIS DECODE] mode={} decode_fps={:.1} zero_copy_frames={} readback_frames={} avg_decode_us={}µs avg_transfer_us={}µs avg_scale_us={}µs avg_copy_us={}µs (scale_pct={:.0}%) pool_hits={} pool_misses={}",
-                        active_mode, fps, window_zero_copy_frames, window_readback_frames, avg_dec, avg_xfer, avg_scl, avg_copy,
+                        "[NATIVIS DECODE] mode={} target={}x{} downscale={} decode_fps={:.1} zero_copy_frames={} readback_frames={} avg_decode_us={}µs avg_transfer_us={}µs avg_scale_us={}µs avg_copy_us={}µs (scale_pct={:.0}%) pool_hits={} pool_misses={}",
+                        active_mode, out_width, out_height, downscale_state, fps, window_zero_copy_frames, window_readback_frames, avg_dec, avg_xfer, avg_scl, avg_copy,
                         (avg_scl as f64 / (avg_dec + avg_xfer + avg_scl + avg_copy).max(1) as f64) * 100.0,
-                        pool_hits, pool_misses,
+                        planar_pool.hits, planar_pool.misses,
                     );
                         decode_count = 0;
                         total_decode_us = 0;
@@ -1355,8 +2522,7 @@ fn decoder_thread(
                         total_copy_us = 0;
                         window_zero_copy_frames = 0;
                         window_readback_frames = 0;
-                        pool_hits = 0;
-                        pool_misses = 0;
+                        planar_pool.reset_counters();
                         thread_window = Instant::now();
                     }
 
@@ -1516,5 +2682,196 @@ mod tests {
 
             ffi::av_frame_free(&mut mock_frame);
         }
+    }
+
+    #[test]
+    fn test_downscale_preference_and_resolution_parsing() {
+        assert_eq!(DownscalePreference::parse("off"), DownscalePreference::Off);
+        assert_eq!(DownscalePreference::parse("OFF"), DownscalePreference::Off);
+        assert_eq!(DownscalePreference::parse("0"), DownscalePreference::Off);
+        assert_eq!(
+            DownscalePreference::parse("false"),
+            DownscalePreference::Off
+        );
+        assert_eq!(
+            DownscalePreference::parse("auto"),
+            DownscalePreference::Auto
+        );
+        assert_eq!(DownscalePreference::parse("cpu"), DownscalePreference::Cpu);
+        assert_eq!(DownscalePreference::parse("gpu"), DownscalePreference::Gpu);
+        assert_eq!(
+            DownscalePreference::parse("unknown_val"),
+            DownscalePreference::Auto
+        );
+
+        assert_eq!(parse_target_resolution_str("1920x1080"), Some((1920, 1080)));
+        assert_eq!(
+            parse_target_resolution_str(" 2560X1440 "),
+            Some((2560, 1440))
+        );
+        assert_eq!(parse_target_resolution_str("0x1080"), None);
+        assert_eq!(parse_target_resolution_str("1920x1080x60"), None);
+        assert_eq!(parse_target_resolution_str("bad"), None);
+
+        // A3 CPU gate: Auto enables CPU downscale only on software decode (`hw_device.is_none()`).
+        // Both HW 8-bit NV12 and HW 10-bit P010LE fail A3 real-time/CPU variance rules on VAAPI
+        // (opt-in via `cpu` or `gpu`).
+        assert!(!should_enable_cpu_downscale(
+            DownscalePreference::Off,
+            None,
+            false
+        ));
+        assert!(!should_enable_cpu_downscale(
+            DownscalePreference::Gpu,
+            Some("vaapi"),
+            true
+        ));
+        assert!(should_enable_cpu_downscale(
+            DownscalePreference::Auto,
+            None,
+            false
+        ));
+        assert!(should_enable_cpu_downscale(
+            DownscalePreference::Auto,
+            None,
+            true
+        ));
+        assert!(!should_enable_cpu_downscale(
+            DownscalePreference::Auto,
+            Some("vaapi"),
+            false
+        ));
+        assert!(!should_enable_cpu_downscale(
+            DownscalePreference::Auto,
+            Some("vaapi"),
+            true
+        ));
+        assert!(!should_enable_cpu_downscale(
+            DownscalePreference::Auto,
+            Some("d3d11va"),
+            true
+        ));
+        assert!(should_enable_cpu_downscale(
+            DownscalePreference::Cpu,
+            Some("vaapi"),
+            true
+        ));
+
+        // A4.1: Gpu falls back to Auto when GPU scale does not apply.
+        assert_eq!(
+            resolve_effective_downscale_pref(DownscalePreference::Gpu, true),
+            DownscalePreference::Gpu
+        );
+        assert_eq!(
+            resolve_effective_downscale_pref(DownscalePreference::Gpu, false),
+            DownscalePreference::Auto
+        );
+        assert!(should_enable_cpu_downscale(
+            resolve_effective_downscale_pref(DownscalePreference::Gpu, false),
+            None,
+            false
+        ));
+        assert!(!should_enable_cpu_downscale(
+            resolve_effective_downscale_pref(DownscalePreference::Gpu, false),
+            Some("d3d11va"),
+            true
+        ));
+    }
+
+    #[test]
+    fn test_resolve_target_monitors_uses_display_bounds_or_unknown() {
+        let rm = ResourceManager::new();
+        // Only assert ResourceManager behavior when NATIVIS_TARGET_RESOLUTION is unset in test env
+        if std::env::var_os("NATIVIS_TARGET_RESOLUTION").is_none() {
+            let (unknown, src_label) = resolve_target_monitors(&rm);
+            assert!(unknown.is_empty());
+            assert_eq!(src_label, "unknown");
+
+            let bounds =
+                nativis_core::DisplayBoundsResource::from_outputs(&[(1920, 1080), (2560, 1440)])
+                    .unwrap();
+            rm.set_display_bounds(bounds);
+            let (monitors, src_label2) = resolve_target_monitors(&rm);
+            assert_eq!(monitors, vec![(1920, 1080), (2560, 1440)]);
+            assert_eq!(src_label2, "DisplayBoundsResource");
+        }
+    }
+
+    #[test]
+    fn test_swscale_nv12_downscale_padded_stride_invariants() {
+        ffmpeg::init().expect("ffmpeg init");
+        // Ultrawide 4096x1716 on 1920x1080 -> 2578x1080 (non-32-aligned width!)
+        let decision =
+            scale::compute_target_size(4096, 1716, &[(1920, 1080)], scale::TargetSizeMode::Cover);
+        assert!(decision.should_downscale);
+        assert_eq!((decision.width, decision.height), (2578, 1080));
+
+        let mut src = ffmpeg::util::frame::video::Video::new(Pixel::NV12, 4096, 1716);
+        src.data_mut(0).fill(128);
+        src.data_mut(1).fill(128);
+
+        let mut dst =
+            ffmpeg::util::frame::video::Video::new(Pixel::NV12, decision.width, decision.height);
+        let mut scaler = Scaler::get(
+            Pixel::NV12,
+            4096,
+            1716,
+            Pixel::NV12,
+            decision.width,
+            decision.height,
+            ScaleFlags::BILINEAR,
+        )
+        .expect("NV12->NV12 scaler");
+        scaler.run(&src, &mut dst).expect("swscale run");
+
+        let y_stride = dst.stride(0) as u32;
+        let uv_stride = dst.stride(1) as u32;
+        assert!(y_stride >= decision.width);
+        assert!(uv_stride >= decision.width);
+        assert_eq!(uv_stride % 2, 0);
+        assert_eq!(dst.data(0).len(), (y_stride * decision.height) as usize);
+        assert_eq!(
+            dst.data(1).len(),
+            (uv_stride * decision.height.div_ceil(2)) as usize
+        );
+    }
+
+    #[test]
+    fn test_no_downscale_reason_label_distinguishes_unknown_fits_and_gates() {
+        let unknown = scale::compute_target_size(3840, 2160, &[], scale::TargetSizeMode::Cover);
+        assert_eq!(
+            no_downscale_reason_label(DownscalePreference::Auto, false, unknown, false),
+            "unknown display bounds"
+        );
+        assert_eq!(
+            no_downscale_reason_label(DownscalePreference::Gpu, false, unknown, false),
+            "unknown display bounds"
+        );
+
+        let fits =
+            scale::compute_target_size(1920, 1080, &[(1920, 1080)], scale::TargetSizeMode::Cover);
+        assert_eq!(
+            no_downscale_reason_label(DownscalePreference::Gpu, false, fits, false),
+            "source fits display (no upscale)"
+        );
+        assert_eq!(
+            no_downscale_reason_label(DownscalePreference::Auto, false, fits, false),
+            "source fits display (no upscale)"
+        );
+
+        let would_scale =
+            scale::compute_target_size(3840, 2160, &[(1920, 1080)], scale::TargetSizeMode::Cover);
+        assert!(
+            no_downscale_reason_label(DownscalePreference::Auto, false, would_scale, false)
+                .contains("auto gate disabled CPU downscale")
+        );
+        assert!(
+            no_downscale_reason_label(DownscalePreference::Gpu, false, would_scale, true)
+                .contains("GPU scale_vaapi failed")
+        );
+        assert_eq!(
+            no_downscale_reason_label(DownscalePreference::Off, false, would_scale, false),
+            "NATIVIS_VIDEO_DOWNSCALE=off"
+        );
     }
 }

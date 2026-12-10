@@ -7,7 +7,7 @@ use nativis_core::{
     resource::{CpuBuffer, ResourceManager},
 };
 use std::time::Duration;
-use tracing::info;
+use tracing::{info, warn};
 
 static CAPABILITIES: &[MediaCapability] = &[MediaCapability::Alpha];
 
@@ -93,38 +93,54 @@ impl MediaBackend for ImageBackend {
         // Drop raw compressed file bytes immediately to minimize peak memory
         drop(bytes);
 
-        // Downscale to target monitor resolution if specified via with_target_resolution
-        // or environment variable NATIVIS_TARGET_RESOLUTION (e.g. "1920x1080").
-        // A 4K image downscaled to 1080p uses only ~8.3 MB instead of ~33 MB,
-        // which brings total image RSS well under 30 MB.
-        let target = self.target_resolution.or_else(|| {
-            std::env::var("NATIVIS_TARGET_RESOLUTION")
-                .ok()
-                .and_then(|val| {
-                    let mut parts = val.split('x');
-                    let w: u32 = parts.next()?.parse().ok()?;
-                    let h: u32 = parts.next()?.parse().ok()?;
-                    Some((w, h))
-                })
-        });
-
-        let dynamic_img = if let Some((max_w, max_h)) = target {
-            if max_w > 0
-                && max_h > 0
-                && (dynamic_img.width() > max_w || dynamic_img.height() > max_h)
-            {
-                info!(
-                    "ImageBackend: downscaling {}x{} to monitor resolution {}x{}",
-                    dynamic_img.width(),
-                    dynamic_img.height(),
-                    max_w,
-                    max_h
-                );
-                dynamic_img.resize(max_w, max_h, image::imageops::FilterType::Triangle)
+        let (monitors, bounds_source) = if let Some(res) = self.target_resolution {
+            (vec![res], "with_target_resolution")
+        } else if let Ok(raw) = std::env::var("NATIVIS_TARGET_RESOLUTION") {
+            if let Some(parsed) = parse_target_resolution_str(&raw) {
+                (vec![parsed], "env:NATIVIS_TARGET_RESOLUTION")
             } else {
-                dynamic_img
+                if !raw.trim().is_empty() {
+                    warn!(
+                        value = %raw,
+                        "ImageBackend: invalid NATIVIS_TARGET_RESOLUTION (expected WxH); checking display bounds"
+                    );
+                }
+                bounds_from_resources(resources)
             }
         } else {
+            bounds_from_resources(resources)
+        };
+
+        let image_downscale = ImageDownscalePreference::from_environment();
+        if let Some(age) = resources.display_bounds_age() {
+            info!(
+                "ImageBackend: bounds from startup (age={:.1}s, source={})",
+                age.as_secs_f64(),
+                bounds_source
+            );
+        }
+
+        let src_w = dynamic_img.width();
+        let src_h = dynamic_img.height();
+        let dynamic_img = if image_downscale == ImageDownscalePreference::Off {
+            info!(
+                "ImageBackend: no downscale (NATIVIS_IMAGE_DOWNSCALE=off, source={}x{})",
+                src_w, src_h
+            );
+            dynamic_img
+        } else if let Some((target_w, target_h)) = compute_cover_target(src_w, src_h, &monitors) {
+            info!(
+                "ImageBackend: downscaling {}x{} -> {}x{} (Cover, source={})",
+                src_w, src_h, target_w, target_h, bounds_source
+            );
+            dynamic_img.resize_exact(target_w, target_h, image::imageops::FilterType::Triangle)
+        } else {
+            if monitors.is_empty() {
+                info!(
+                    "ImageBackend: no downscale (unknown display bounds, source={}x{})",
+                    src_w, src_h
+                );
+            }
             dynamic_img
         };
 
@@ -255,10 +271,112 @@ impl MediaBackend for ImageBackend {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ImageDownscalePreference {
+    Off,
+    Auto,
+}
+
+impl ImageDownscalePreference {
+    fn from_environment() -> Self {
+        let raw = std::env::var("NATIVIS_IMAGE_DOWNSCALE").unwrap_or_else(|_| "auto".to_owned());
+        Self::parse(&raw)
+    }
+
+    fn parse(raw: &str) -> Self {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "" | "auto" => Self::Auto,
+            "off" | "0" | "false" => Self::Off,
+            other => {
+                warn!(
+                    value = other,
+                    "ImageBackend: unknown NATIVIS_IMAGE_DOWNSCALE value; using auto"
+                );
+                Self::Auto
+            }
+        }
+    }
+}
+
+fn parse_target_resolution_str(val: &str) -> Option<(u32, u32)> {
+    let mut parts = val.trim().split(['x', 'X']);
+    let w: u32 = parts.next()?.trim().parse().ok()?;
+    let h: u32 = parts.next()?.trim().parse().ok()?;
+    if parts.next().is_some() || w == 0 || h == 0 {
+        return None;
+    }
+    Some((w, h))
+}
+
+fn bounds_from_resources(resources: &ResourceManager) -> (Vec<(u32, u32)>, &'static str) {
+    if let Some(bounds) = resources.display_bounds() {
+        let list: Vec<(u32, u32)> = bounds
+            .outputs()
+            .iter()
+            .map(|o| (o.width, o.height))
+            .collect();
+        if !list.is_empty() {
+            return (list, "DisplayBoundsResource");
+        }
+    }
+    (Vec::new(), "unknown")
+}
+
+#[inline]
+fn round_up_even(value: f64) -> u32 {
+    // Identical to nativis_plugin_video::scale::round_up_even:
+    // subtract tiny epsilon so exact integer products do not ceil to +1/+2
+    // from IEEE-754 noise, round up so target is never 1px below monitor size,
+    // and align to even (>= 2).
+    let n = (value - 1e-9).max(0.0).ceil() as u32;
+    let even = n + (n & 1);
+    even.max(2)
+}
+
+/// Computes Cover target dimensions using the exact same formula as
+/// `plugins/video_backend/src/scale.rs::compute_target_size` (kept local per D4).
+fn compute_cover_target(src_w: u32, src_h: u32, monitors: &[(u32, u32)]) -> Option<(u32, u32)> {
+    if src_w == 0 || src_h == 0 {
+        return None;
+    }
+
+    let mut max_scale: Option<f64> = None;
+    for &(mw, mh) in monitors {
+        if mw == 0 || mh == 0 {
+            continue;
+        }
+        let s = (mw as f64 / src_w as f64).max(mh as f64 / src_h as f64);
+        max_scale = Some(match max_scale {
+            Some(prev) => prev.max(s),
+            None => s,
+        });
+    }
+
+    let scale = max_scale?;
+    if scale >= 1.0 - 1e-9 {
+        return None;
+    }
+
+    let tw = round_up_even(src_w as f64 * scale);
+    let th = round_up_even(src_h as f64 * scale);
+
+    if (tw >= src_w && th >= src_h) || tw > src_w || th > src_h {
+        return None;
+    }
+
+    let src_area = u64::from(src_w) * u64::from(src_h);
+    let dst_area = u64::from(tw) * u64::from(th);
+    if dst_area * 100 >= src_area * 81 {
+        return None;
+    }
+
+    Some((tw, th))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
-    use nativis_core::contract::ResourceHandle;
+    use nativis_core::{contract::ResourceHandle, DisplayBoundsResource};
 
     #[test]
     fn emits_a_static_frame_once() {
@@ -316,5 +434,137 @@ mod tests {
             "CpuBuffer must be freed on second tick to reclaim host RAM"
         );
         assert!(backend.handle.is_none());
+    }
+
+    #[test]
+    fn test_cover_target_semantics_matches_video_scale_vectors() {
+        assert_eq!(
+            compute_cover_target(3840, 2160, &[(1920, 1080)]),
+            Some((1920, 1080))
+        );
+        assert_eq!(
+            compute_cover_target(3840, 2160, &[(2560, 1440)]),
+            Some((2560, 1440))
+        );
+        assert_eq!(
+            compute_cover_target(7680, 4320, &[(1920, 1080)]),
+            Some((1920, 1080))
+        );
+        // Never upscale same-size or smaller source
+        assert_eq!(compute_cover_target(3840, 2160, &[(3840, 2160)]), None);
+        assert_eq!(compute_cover_target(1280, 720, &[(1920, 1080)]), None);
+        // Ultrawide Cover preserves 1080p height instead of shrinking to 1920x804 (Fit)
+        assert_eq!(
+            compute_cover_target(4096, 1716, &[(1920, 1080)]),
+            Some((2578, 1080))
+        );
+        // Portrait video on landscape and portrait monitors
+        assert_eq!(
+            compute_cover_target(2160, 3840, &[(1920, 1080)]),
+            Some((1920, 3414))
+        );
+        assert_eq!(
+            compute_cover_target(2160, 3840, &[(1080, 1920)]),
+            Some((1080, 1920))
+        );
+        // Odd dimensions round up (never 1px below monitor) and align to even >= 2
+        let odd = compute_cover_target(3841, 2161, &[(1921, 1081)]).unwrap();
+        assert_eq!(odd.0 % 2, 0);
+        assert_eq!(odd.1 % 2, 0);
+        assert!(odd.0 >= 1921 && odd.1 >= 1081);
+        assert_eq!(compute_cover_target(100, 100, &[(1, 1)]), Some((2, 2)));
+        // Multi-monitor picks largest requirement
+        assert_eq!(
+            compute_cover_target(3840, 2160, &[(1920, 1080), (2560, 1440)]),
+            Some((2560, 1440))
+        );
+        assert_eq!(
+            compute_cover_target(3840, 2160, &[(1920, 1080), (3840, 2160)]),
+            None
+        );
+        assert_eq!(
+            compute_cover_target(3840, 2160, &[(1920, 1080), (1080, 1920)]),
+            Some((3414, 1920))
+        );
+        // Unknown / zero / <81% savings threshold
+        assert_eq!(compute_cover_target(3840, 2160, &[]), None);
+        assert_eq!(
+            compute_cover_target(3840, 2160, &[(0, 1080), (1920, 0)]),
+            None
+        );
+        assert_eq!(compute_cover_target(0, 2160, &[(1920, 1080)]), None);
+        assert_eq!(compute_cover_target(2048, 1152, &[(1920, 1080)]), None);
+
+        assert_eq!(
+            ImageDownscalePreference::parse("off"),
+            ImageDownscalePreference::Off
+        );
+        assert_eq!(
+            ImageDownscalePreference::parse("0"),
+            ImageDownscalePreference::Off
+        );
+        assert_eq!(
+            ImageDownscalePreference::parse("false"),
+            ImageDownscalePreference::Off
+        );
+        assert_eq!(
+            ImageDownscalePreference::parse("auto"),
+            ImageDownscalePreference::Auto
+        );
+        assert_eq!(
+            ImageDownscalePreference::parse(""),
+            ImageDownscalePreference::Auto
+        );
+    }
+
+    #[test]
+    fn test_open_uses_display_bounds_resource_and_unknown_stays_full() {
+        let dir = std::env::temp_dir().join(format!("nativis_img_test_{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let img_path = dir.join("test_4k.png");
+        let img = image::RgbaImage::from_pixel(3840, 2160, image::Rgba([10, 20, 30, 255]));
+        img.save(&img_path).unwrap();
+
+        let asset = AssetPath::parse(img_path.to_str().unwrap()).unwrap();
+        let clock = MediaClock::new();
+
+        // 1. Unknown DisplayBoundsResource -> unscaled 3840x2160 (only when NATIVIS_TARGET_RESOLUTION unset)
+        if std::env::var_os("NATIVIS_TARGET_RESOLUTION").is_none() {
+            let res_unknown = ResourceManager::new();
+            let mut backend_unknown = ImageBackend::new();
+            backend_unknown.open(&asset, &clock, &res_unknown).unwrap();
+            let handle = backend_unknown.handle.unwrap();
+            let frame = backend_unknown.frame.as_ref().unwrap();
+            assert_eq!((frame.width, frame.height), (3840, 2160));
+            let mut bytes = 0;
+            res_unknown.acquire(handle, |res| {
+                let buf = res.as_any().downcast_ref::<CpuBuffer>().unwrap();
+                bytes = buf.data.len();
+                assert_eq!((buf.width, buf.height), (3840, 2160));
+                true
+            });
+            assert_eq!(bytes, 3840 * 2160 * 4);
+            backend_unknown.close();
+        }
+
+        // 2. DisplayBoundsResource(1920x1080) -> downscales 4K to 1920x1080
+        let res_1080p = ResourceManager::new();
+        res_1080p.set_display_bounds(DisplayBoundsResource::from_outputs(&[(1920, 1080)]).unwrap());
+        let mut backend_scaled = ImageBackend::new();
+        backend_scaled.open(&asset, &clock, &res_1080p).unwrap();
+        let handle = backend_scaled.handle.unwrap();
+        let frame = backend_scaled.frame.as_ref().unwrap();
+        assert_eq!((frame.width, frame.height), (1920, 1080));
+        let mut bytes = 0;
+        res_1080p.acquire(handle, |res| {
+            let buf = res.as_any().downcast_ref::<CpuBuffer>().unwrap();
+            bytes = buf.data.len();
+            assert_eq!((buf.width, buf.height), (1920, 1080));
+            true
+        });
+        assert_eq!(bytes, 1920 * 1080 * 4);
+        backend_scaled.close();
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
