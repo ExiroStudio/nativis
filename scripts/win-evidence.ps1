@@ -810,7 +810,7 @@ foreach ($item in $arr) {
             }
 
             try { $proc.Refresh() } catch {}
-            $ws = 0UL; $priv = 0UL; $paged = 0UL; $virt = 0UL; $peakWs = 0UL; $privWs = 0UL
+            $ws = [uint64]0; $priv = [uint64]0; $paged = [uint64]0; $virt = [uint64]0; $peakWs = [uint64]0; $privWs = [uint64]0
             if (-not $proc.HasExited) {
                 $ws = [uint64]$proc.WorkingSet64
                 $priv = [uint64]$proc.PrivateMemorySize64
