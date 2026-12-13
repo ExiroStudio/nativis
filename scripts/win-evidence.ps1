@@ -688,10 +688,11 @@ foreach ($dll in (Get-ChildItem -LiteralPath $exeDir -Filter "*.dll" -ErrorActio
     }
 }
 
+# Do NOT execute nativis here: it has no --version flag, so `nativis --version` is treated as a
+# wallpaper path (starts/blocks as a daemon that falls back to CuteBunny.jpg, or sends SetWallpaper
+# "--version" to a running daemon, and overwrites active_wallpaper in config.json).
 $exeVer = ""
-try {
-    $exeVer = (& $NativisExe --version 2>$null | Out-String).Trim()
-} catch {}
+try { $exeVer = [string](Get-Item -LiteralPath $NativisExe).VersionInfo.FileVersion } catch {}
 
 $ffprobeCmd = Get-Command "ffprobe.exe" -ErrorAction SilentlyContinue
 $vmmapCmd = Get-Command "vmmap.exe" -ErrorAction SilentlyContinue
@@ -932,10 +933,15 @@ foreach ($item in $arr) {
 
         # Gracefully ask our launched process to close, then terminate only our PID if needed
         if (-not $proc.HasExited) {
+            # Restore env BEFORE running any nativis CLI: every invocation calls init_from_env() and
+            # File::create()s NATIVIS_FRAME_TRACE, which would truncate this run's trace.
+            foreach ($k in $envKeys) {
+                [System.Environment]::SetEnvironmentVariable($k, $savedEnv[$k], "Process")
+            }
+            # Graceful shutdown over IPC so the trace writer flushes; force-kill only as fallback.
             try {
-                if ($proc.CloseMainWindow()) {
-                    [void]$proc.WaitForExit(3000)
-                }
+                [void](& $NativisExe stop 2>&1 | Out-String)
+                [void]$proc.WaitForExit(8000)
             } catch {}
             if (-not $proc.HasExited) {
                 try {
