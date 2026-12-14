@@ -29,14 +29,32 @@ $Clip = (Resolve-Path -LiteralPath $Clip).Path
 New-Item -ItemType Directory -Force -Path $OutDir | Out-Null
 $OutDir = (Resolve-Path -LiteralPath $OutDir).Path
 
+function Stop-NativisDaemon([string]$Exe) {
+    $name = [System.IO.Path]::GetFileNameWithoutExtension($Exe)
+    try { [void](& $Exe stop 2>&1 | Out-String) } catch {}
+    Start-Sleep -Milliseconds 700
+    foreach ($p in @(Get-Process -Name $name -ErrorAction SilentlyContinue)) {
+        try { Stop-Process -Id $p.Id -Force -ErrorAction SilentlyContinue } catch {}
+    }
+    Start-Sleep -Milliseconds 700
+    return @(Get-Process -Name $name -ErrorAction SilentlyContinue).Count
+}
+
+if ((Stop-NativisDaemon $NativisExe) -gt 0) {
+    throw "Could not stop existing nativis process(es). Stop them manually and re-run."
+}
+
 function Capture-Mode([string]$ModeName, [string]$OutPng, [string]$LogFile) {
+    if ((Stop-NativisDaemon $NativisExe) -gt 0) {
+        throw "A nativis process is still alive before capture for $ModeName."
+    }
     $savedDs = [System.Environment]::GetEnvironmentVariable("NATIVIS_VIDEO_DOWNSCALE", "Process")
     $savedZc = [System.Environment]::GetEnvironmentVariable("NATIVIS_D3D11_ZERO_COPY", "Process")
     $proc = $null
     try {
         [System.Environment]::SetEnvironmentVariable("NATIVIS_VIDEO_DOWNSCALE", $ModeName, "Process")
         [System.Environment]::SetEnvironmentVariable("NATIVIS_D3D11_ZERO_COPY", "0", "Process")
-        $proc = Start-Process -FilePath $NativisExe -ArgumentList @($Clip) -RedirectStandardError $LogFile -PassThru
+        $proc = Start-Process -FilePath $NativisExe -ArgumentList @($Clip) -RedirectStandardOutput $LogFile -RedirectStandardError ($LogFile + ".err") -PassThru
         Start-Sleep -Seconds $SettleSec
 
         $bounds = [System.Windows.Forms.Screen]::PrimaryScreen.Bounds
@@ -50,11 +68,13 @@ function Capture-Mode([string]$ModeName, [string]$OutPng, [string]$LogFile) {
             $bmp.Dispose()
         }
     } finally {
-        if ($null -ne $proc -and (-not $proc.HasExited)) {
-            try { Stop-Process -Id $proc.Id -Force -ErrorAction SilentlyContinue } catch {}
-        }
         [System.Environment]::SetEnvironmentVariable("NATIVIS_VIDEO_DOWNSCALE", $savedDs, "Process")
         [System.Environment]::SetEnvironmentVariable("NATIVIS_D3D11_ZERO_COPY", $savedZc, "Process")
+        if ($null -ne $proc -and (-not $proc.HasExited)) {
+            [void](Stop-NativisDaemon $NativisExe)
+        } else {
+            [void](Stop-NativisDaemon $NativisExe)
+        }
     }
 }
 

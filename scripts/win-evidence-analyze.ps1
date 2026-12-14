@@ -140,6 +140,7 @@ if ($null -ne $envData) {
 # --- Discover runs ---
 $runDirs = @(Get-ChildItem -LiteralPath $EvidenceDir -Directory | Where-Object { $_.Name -like "run-*" } | Sort-Object Name)
 $perRunSummaries = New-Object System.Collections.Generic.List[object]
+$skippedRuns = New-Object System.Collections.Generic.List[string]
 
 foreach ($rd in $runDirs) {
     $tracePath = Join-Path $rd.FullName "trace-frames.csv"
@@ -147,13 +148,19 @@ foreach ($rd in $runDirs) {
     $metaPath = Join-Path $rd.FullName "run-meta.json"
     $outAnalyzedPath = Join-Path $rd.FullName "analyzed-frames.csv"
 
-    if (-not (Test-Path -LiteralPath $tracePath)) {
-        continue
-    }
-
     $meta = $null
     if (Test-Path -LiteralPath $metaPath) {
         $meta = Get-Content -LiteralPath $metaPath -Raw | ConvertFrom-Json
+    }
+
+    $launchInvalid = ""
+    if ($null -ne $meta -and $null -ne $meta.PSObject.Properties["invalid_reason"]) {
+        $launchInvalid = [string]$meta.invalid_reason
+    }
+
+    if (-not (Test-Path -LiteralPath $tracePath)) {
+        $skippedRuns.Add(("{0}: NO DATA (no trace-frames.csv){1}" -f $rd.Name, $(if ($launchInvalid) { ", reason=$launchInvalid" } else { "" })))
+        continue
     }
 
     $modeKey = $rd.Name
@@ -207,6 +214,7 @@ foreach ($rd in $runDirs) {
     }
 
     if ($csvLines.Count -lt 2) {
+        $skippedRuns.Add(("{0}: NO DATA (trace has header only, 0 frames){1}" -f $rd.Name, $(if ($launchInvalid) { ", reason=$launchInvalid" } else { "" })))
         continue
     }
 
@@ -457,6 +465,12 @@ foreach ($g in $groups) {
 $md.Add("")
 $md.Add("## 4. Per-Run Validity & Cross-Check Details")
 $md.Add("")
+if ($skippedRuns.Count -gt 0) {
+    $md.Add(("**WARNING: {0} of {1} run(s) produced no frames and are excluded from every table above.**" -f $skippedRuns.Count, $runDirs.Count))
+    $md.Add("")
+    foreach ($sk in $skippedRuns) { $md.Add("- $sk") }
+    $md.Add("")
+}
 foreach ($r in $perRunSummaries) {
     $privD = if ($null -ne $r.cross_priv_diff_pct) { $r.cross_priv_diff_pct.ToString("F1", $inv) + "%" } else { "N/A" }
     $wsD = if ($null -ne $r.cross_ws_diff_pct) { $r.cross_ws_diff_pct.ToString("F1", $inv) + "%" } else { "N/A" }

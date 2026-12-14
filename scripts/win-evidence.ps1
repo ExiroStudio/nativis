@@ -688,10 +688,11 @@ foreach ($dll in (Get-ChildItem -LiteralPath $exeDir -Filter "*.dll" -ErrorActio
     }
 }
 
+# Do NOT execute nativis here: it has no --version flag, so `nativis --version` is treated as a
+# wallpaper path (starts/blocks as a daemon that falls back to CuteBunny.jpg, or sends SetWallpaper
+# "--version" to a running daemon, and overwrites active_wallpaper in config.json).
 $exeVer = ""
-try {
-    $exeVer = (& $NativisExe --version 2>$null | Out-String).Trim()
-} catch {}
+try { $exeVer = [string](Get-Item -LiteralPath $NativisExe).VersionInfo.FileVersion } catch {}
 
 $ffprobeCmd = Get-Command "ffprobe.exe" -ErrorAction SilentlyContinue
 $vmmapCmd = Get-Command "vmmap.exe" -ErrorAction SilentlyContinue
@@ -719,6 +720,26 @@ foreach ($c in $Clips) {
 }
 
 # --- Execute runs ---
+function Stop-NativisDaemon {
+    # nativis <clip> hands off to an already-running daemon over IPC and exits, so a leftover
+    # daemon silently invalidates a run. Stop it gracefully, then force-kill any remaining
+    # process with the same image name. Returns the number of processes still alive.
+    param([string]$Exe)
+    $name = [System.IO.Path]::GetFileNameWithoutExtension($Exe)
+    try { [void](& $Exe stop 2>&1 | Out-String) } catch {}
+    Start-Sleep -Milliseconds 700
+    foreach ($p in @(Get-Process -Name $name -ErrorAction SilentlyContinue)) {
+        try { Stop-Process -Id $p.Id -Force -ErrorAction SilentlyContinue } catch {}
+    }
+    Start-Sleep -Milliseconds 700
+    return @(Get-Process -Name $name -ErrorAction SilentlyContinue).Count
+}
+
+$leftover = Stop-NativisDaemon -Exe $NativisExe
+if ($leftover -gt 0) {
+    throw "Could not stop existing nativis process(es) ($leftover left). Stop them manually and re-run."
+}
+
 $runRecords = @()
 $runIndex = 0
 $targetActiveSeconds = $WarmupSec + $DurationSec
@@ -739,6 +760,11 @@ foreach ($item in $arr) {
     $metaPath = Join-Path $runDir "run-meta.json"
 
     Write-Host ("[{0}/{1}] Running {2} ..." -f $runIndex, $arr.Length, $tag)
+
+    $leftover = Stop-NativisDaemon -Exe $NativisExe
+    if ($leftover -gt 0) {
+        throw "A nativis process is still alive before run $runIndex; refusing to measure the wrong process."
+    }
 
     # Save & set child env vars cleanly (Process scope only; restore in finally)
     $envKeys = @("NATIVIS_VIDEO_DOWNSCALE", "NATIVIS_D3D11_ZERO_COPY", "NATIVIS_D3D11_GPU_PREFERENCE", "NATIVIS_FRAME_TRACE", "NATIVIS_FRAME_TRACE_OS_INTERVAL", "NATIVIS_LOG", "RUST_LOG")
@@ -810,7 +836,7 @@ foreach ($item in $arr) {
             }
 
             try { $proc.Refresh() } catch {}
-            $ws = 0UL; $priv = 0UL; $paged = 0UL; $virt = 0UL; $peakWs = 0UL; $privWs = 0UL
+            $ws = [uint64]0; $priv = [uint64]0; $paged = [uint64]0; $virt = [uint64]0; $peakWs = [uint64]0; $privWs = [uint64]0
             if (-not $proc.HasExited) {
                 $ws = [uint64]$proc.WorkingSet64
                 $priv = [uint64]$proc.PrivateMemorySize64
@@ -907,10 +933,15 @@ foreach ($item in $arr) {
 
         # Gracefully ask our launched process to close, then terminate only our PID if needed
         if (-not $proc.HasExited) {
+            # Restore env BEFORE running any nativis CLI: every invocation calls init_from_env() and
+            # File::create()s NATIVIS_FRAME_TRACE, which would truncate this run's trace.
+            foreach ($k in $envKeys) {
+                [System.Environment]::SetEnvironmentVariable($k, $savedEnv[$k], "Process")
+            }
+            # Graceful shutdown over IPC so the trace writer flushes; force-kill only as fallback.
             try {
-                if ($proc.CloseMainWindow()) {
-                    [void]$proc.WaitForExit(3000)
-                }
+                [void](& $NativisExe stop 2>&1 | Out-String)
+                [void]$proc.WaitForExit(8000)
             } catch {}
             if (-not $proc.HasExited) {
                 try {
@@ -980,6 +1011,23 @@ foreach ($item in $arr) {
         if ($null -ne $proc -and (-not $proc.HasExited)) {
             try { Stop-Process -Id $proc.Id -Force -ErrorAction SilentlyContinue } catch {}
         }
+        [void](Stop-NativisDaemon -Exe $NativisExe)
+    }
+
+    # Validity of the launch itself: IPC hand-off or early exit means nothing was measured.
+    $invalidReason = ""
+    if (Test-Path -LiteralPath $stdoutPath) {
+        $outTxt = Get-Content -LiteralPath $stdoutPath -Raw -ErrorAction SilentlyContinue
+        if ($null -ne $outTxt -and $outTxt -match "Daemon is already running") {
+            $invalidReason = "ipc_handoff_to_existing_daemon"
+        }
+    }
+    if ($invalidReason -eq "" -and $hangDetected) { $invalidReason = "hang_detected" }
+    if ($invalidReason -eq "" -and (($endUtcMs - $startUtcMs) / 1000.0) -lt ($targetActiveSeconds - 1)) {
+        $invalidReason = "process_exited_early"
+    }
+    if ($invalidReason -ne "") {
+        Write-Warning ("Run {0} INVALID: {1}" -f $tag, $invalidReason)
     }
 
     $meta = @{
@@ -1001,6 +1049,7 @@ foreach ($item in $arr) {
         exit_code = $exitCode
         hang_detected = $hangDetected
         baseline_after_open_private_bytes = $baselineAfterOpen
+        invalid_reason = $invalidReason
     }
     Set-Content -LiteralPath $metaPath -Value ($meta | ConvertTo-Json -Depth 4) -Encoding ASCII
     $runRecords += $meta
