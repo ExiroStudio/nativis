@@ -105,20 +105,30 @@ jobs:
         with:
           key: ${{ runner.os }}-cargo-release
 
+      - name: Cache FFmpeg Development Libraries (Windows MSVC)
+        uses: actions/cache@v4
+        with:
+          path: C:\ffmpeg
+          key: win-ffmpeg-autobuild-2026-12-15-12-47-171a3a20
+
       - name: Install FFmpeg Development Libraries (Windows MSVC)
         shell: pwsh
         run: |
           $ErrorActionPreference = "Stop"
-          # C7: Pin immutable dated release matching ffmpeg-sys-next 9.0.x with SHA-256 integrity verification
-          $url = "https://github.com/FFmpeg-Builds/FFmpeg-Builds/releases/download/autobuild-2026-11-25-12-41/ffmpeg-n9.0.2-963-g4d831360c9-win64-gpl-shared-9.0.zip"
-          $expectedHash = "922b4ca843ee388f49898991effbfd5396c828e467c4738a05d3a908344ec529"
-          Write-Host "Downloading FFmpeg 9.0 shared build from $url..."
-          Invoke-WebRequest -Uri $url -OutFile "ffmpeg.zip"
-          $actualHash = (Get-FileHash -Algorithm SHA256 "ffmpeg.zip").Hash.ToLower()
-          if ($actualHash -ne $expectedHash) {
-              throw "FFmpeg download checksum mismatch! Expected $expectedHash, got $actualHash"
+          # C7: Pin immutable dated release matching ffmpeg-sys-next 9.x with SHA-256 integrity verification
+          $url = "https://github.com/FFmpeg-Builds/FFmpeg-Builds/releases/download/autobuild-2026-12-15-12-47/ffmpeg-n9.1-36-g6a99270c64-win64-gpl-shared-9.1.zip"
+          $expectedHash = "171a3a20c782dcb47131bd6c3b09398bae2ca4bbed8bc8a68bab425ea197869c"
+          if (-not (Test-Path "C:\ffmpeg") -or $null -eq (Get-ChildItem -Path "C:\ffmpeg" -Directory -ErrorAction SilentlyContinue | Select-Object -First 1)) {
+              Write-Host "Downloading FFmpeg 9.1 shared build from $url..."
+              Invoke-WebRequest -Uri $url -OutFile "ffmpeg.zip"
+              $actualHash = (Get-FileHash -Algorithm SHA256 "ffmpeg.zip").Hash.ToLower()
+              if ($actualHash -ne $expectedHash) {
+                  throw "FFmpeg download checksum mismatch! Expected $expectedHash, got $actualHash"
+              }
+              Expand-Archive -Path "ffmpeg.zip" -DestinationPath "C:\ffmpeg"
+          } else {
+              Write-Host "Using cached FFmpeg installation in C:\ffmpeg"
           }
-          Expand-Archive -Path "ffmpeg.zip" -DestinationPath "C:\ffmpeg"
           $extractedDir = Get-ChildItem -Path "C:\ffmpeg" -Directory | Select-Object -First 1 -ExpandProperty FullName
           Write-Host "Setting FFMPEG_DIR=$extractedDir"
 
