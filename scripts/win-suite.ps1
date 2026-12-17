@@ -1276,12 +1276,13 @@ function Build-SuitePlan {
     )
 
     $plan = New-Object System.Collections.Generic.List[hashtable]
-    $mainClip = if ($ClipEntries.Count -gt 0) { $ClipEntries[0] } else { $null }
-    foreach ($c in $ClipEntries) {
+    $safeClips = @($ClipEntries | Where-Object { $null -ne $_ })
+    $mainClip = if ($safeClips.Count -gt 0) { $safeClips[0] } else { $null }
+    foreach ($c in $safeClips) {
         if ($c.file -match "video4k|h264_4k30") { $mainClip = $c; break }
     }
     $clip1080 = $null
-    foreach ($c in $ClipEntries) {
+    foreach ($c in $safeClips) {
         if ($c.file -match "1080p30") { $clip1080 = $c; break }
     }
 
@@ -1289,10 +1290,11 @@ function Build-SuitePlan {
     $repMain = if ($OverrideRepeats -gt 0) { $OverrideRepeats } elseif ($ProfileName -eq "quick") { 1 } else { 3 }
     $repSub = if ($OverrideRepeats -gt 0) { $OverrideRepeats } elseif ($ProfileName -eq "quick") { 1 } else { 2 }
 
+    $safeFilter = @($ScenarioFilter | Where-Object { -not [string]::IsNullOrWhiteSpace([string]$_) })
     $want = {
         param([string]$Sid)
-        if ($ScenarioFilter.Count -eq 0) { return $true }
-        return ($ScenarioFilter -contains $Sid)
+        if (@($safeFilter).Count -eq 0) { return $true }
+        return ($safeFilter -contains $Sid)
     }
 
     # S0: Idle baseline
@@ -2496,6 +2498,7 @@ if ($SelfTest.IsPresent) {
         $analyzerScript = Join-Path $PSScriptRoot "win-suite-analyze.ps1"
         if (Test-Path -LiteralPath $analyzerScript) {
             & $analyzerScript -SelfTest
+            if ($LASTEXITCODE -and $LASTEXITCODE -ne 0) { throw ("Analyzer SelfTest failed with exit code " + $LASTEXITCODE) }
         } else {
             Write-Host "  (win-suite-analyze.ps1 not found alongside win-suite.ps1; skipping analyzer selftest)"
         }

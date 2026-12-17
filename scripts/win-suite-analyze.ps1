@@ -64,7 +64,7 @@ function Format-NumOrNa {
 
 function Compute-LinearSlopePerHour {
     param([double[]]$XsSec, [double[]]$YsVal)
-    if ($null -eq $XsSec -or $XsSec.Count -lt 3 -or $YsVal.Count -ne $XsSec.Count) {
+    if ($null -eq $XsSec -or $null -eq $YsVal -or $XsSec.Count -lt 3 -or $YsVal.Count -ne $XsSec.Count) {
         return @{ slope_per_hr = $null; window_sec = 0.0; n = 0 }
     }
     $n = $XsSec.Count
@@ -348,7 +348,8 @@ function Invoke-AnalyzeSingleRun {
     }
 
     # Authoritative PWS (prefer QWS -> PV2 -> EX2)
-    $pwsActiveList = if ($natQws.Count -gt 0) { $natQws } elseif ($natPv2.Count -gt 0) { $natPv2 } else { $natEx2 }
+    $pwsActiveList = $natEx2
+    if ($natQws.Count -gt 0) { $pwsActiveList = $natQws } elseif ($natPv2.Count -gt 0) { $pwsActiveList = $natPv2 }
     $pwsMethodDiffPct = $null
     $pwsCrossStatus = "N/A"
     if ($natQws.Count -gt 0 -and ($natPv2.Count -gt 0 -or $natEx2.Count -gt 0)) {
@@ -446,10 +447,10 @@ function Invoke-AnalyzeSingleRun {
     }
 
     # Linear regression slopes (for S6 or long runs)
-    $slopePriv = Compute-LinearSlopePerHour $natTsSec.ToArray() $natPriv.ToArray()
-    $slopePws = Compute-LinearSlopePerHour $natTsSec.ToArray() $pwsActiveList.ToArray()
-    $slopeHnd = Compute-LinearSlopePerHour $natTsSec.ToArray() $natHnd.ToArray()
-    $slopeThr = Compute-LinearSlopePerHour $natTsSec.ToArray() $natThr.ToArray()
+    $slopePriv = Compute-LinearSlopePerHour ([double[]]@($natTsSec)) ([double[]]@($natPriv))
+    $slopePws = Compute-LinearSlopePerHour ([double[]]@($natTsSec)) ([double[]]@($pwsActiveList))
+    $slopeHnd = Compute-LinearSlopePerHour ([double[]]@($natTsSec)) ([double[]]@($natHnd))
+    $slopeThr = Compute-LinearSlopePerHour ([double[]]@($natTsSec)) ([double[]]@($natThr))
 
     # Regions attribution (regions-steady.csv) + Modules (modules-steady.csv)
     $regRows = Safe-ImportCsv (Join-Path $dir "regions-steady.csv")
@@ -981,7 +982,8 @@ if ($SelfTest.IsPresent) {
                 $tr.Add(("# stream_meta decode_mode={0} codec_name=hevc profile=Main fps={1} decoder_initial_pool_size={2}" -f $dec, $fps, $(if ($poolSz -gt 0) { $poolSz } else { 20 })))
                 $tr.Add("# present_stats t=10000000 monitor=0 calls=30 new=30 repeat=0 block_us_p50=120 block_us_p99=800 sync_interval=1")
                 $tr.Add("frame_idx,pts_us,resource_id,t_decode_done_ticks,t_transfer_done_ticks,t_submit_ticks,t_present_ticks,t_release_ticks,decoder_slice_idx,decoder_slice_bytes,decoder_pool_bytes,transfer_buf_bytes,slot_idx,slot_hit,slot_strong_count,slot_bytes,pool_total_bytes,sink_upload_bytes,renderer_live_bytes,live_frames,accounted_live_bytes,os_working_set_bytes,os_private_bytes,os_private_ws_bytes,gpu_local_bytes,gpu_nonlocal_bytes")
-                $tickStep = [int64](10000000.0 / $fps)
+                $safeFps = if ($fps -gt 0.1) { $fps } else { 30.0 }
+                $tickStep = [int64](10000000.0 / $safeFps)
                 $inAppNonLoc = if ($mismatchGpu) { 99000000 } else { 314572800 }
                 $pSizeBytes = $(if ($poolSz -gt 0) { $poolSz } else { 20 }) * 12533760
                 for ($fi = 0; $fi -lt 30; $fi++) {
@@ -1016,17 +1018,21 @@ if ($SelfTest.IsPresent) {
         for ($r = 1; $r -le 3; $r++) { $idx++; & $makeSynthRun $idx "S2a" "main_zc0_ds-cpu" "cpu" "0" "minimum_power" "d3d11va+cpu_readback" 3.8 185.0 7.0 540.0 30.0 $true "" $false 0.0 $false 20 }
         # 18-20. S2a Zero-copy (different tradeoff: lower CPU, higher PWS/RAM or equal)
         for ($r = 1; $r -le 3; $r++) { $idx++; & $makeSynthRun $idx "S2a" "main_zc1_ds-off" "off" "1" "minimum_power" "d3d11va+zero_copy" 0.9 470.0 9.0 560.0 30.0 $true "" $false 0.0 $false 23 }
-        # 21. S3 paused
+        # 19. S3 paused
         $idx++; & $makeSynthRun $idx "S3" "pause_virtual_screen" "gpu" "0" "minimum_power" "d3d11va+cpu_readback" 0.01 40.0 0.0 420.0 30.0 $true "" $false 0.0 $false 20
-        # 22. S4 software fallback
+        # 20. S4 software fallback
         $idx++; & $makeSynthRun $idx "S4" "sw_fallback" "off" "0" "minimum_power" "software" 26.0 380.0 2.0 720.0 30.0 $true "" $false 0.0 $false 0
-        # 23. S6 long run with +60.0 MiB/hr leak
+        # 21. S6 long run with +60.0 MiB/hr leak
         $idx++; & $makeSynthRun $idx "S6" "long_leak_test" "gpu" "0" "minimum_power" "d3d11va+cpu_readback" 1.2 165.0 6.5 520.0 30.0 $true "" $false 60.0 $false 20
-        # 24. S8 pool sweep
+        # 22-25. S8 pool sweep + S2b 1080p60
+        $idx++; & $makeSynthRun $idx "S8" "pool_12" "gpu" "0" "minimum_power" "d3d11va+cpu_readback" 1.2 158.0 6.2 460.0 30.0 $true "" $false 0.0 $false 12
         $idx++; & $makeSynthRun $idx "S8" "pool_8" "gpu" "0" "minimum_power" "d3d11va+cpu_readback" 1.2 150.0 6.0 410.0 30.0 $true "" $false 0.0 $false 8
-        # 25. Noisy run + GPU counter mismatch
+        $idx++; & $makeSynthRun $idx "S8" "pool_6" "gpu" "0" "minimum_power" "d3d11va+cpu_readback" 1.3 142.0 6.1 390.0 30.0 $true "" $false 0.0 $false 6
+        $idx++; & $makeSynthRun $idx "S2b" "h264_1080p60_zc0_ds-gpu" "gpu" "0" "minimum_power" "d3d11va+cpu_readback" 1.4 130.0 5.5 340.0 60.0 $true "" $false 0.0 $false 20
+        $idx++; & $makeSynthRun $idx "S2b" "h264_1080p60_zc0_ds-off" "off" "0" "minimum_power" "d3d11va+cpu_readback" 1.9 145.0 6.0 360.0 60.0 $true "" $false 0.0 $false 20
+        # 26. Noisy run + GPU counter mismatch
         $idx++; & $makeSynthRun $idx "S2a" "main_noisy_mismatch" "cpu" "0" "minimum_power" "d3d11va+cpu_readback" 4.0 190.0 8.0 550.0 30.0 $true "" $true 0.0 $true 20
-        # 26. Invalid IPC handoff run
+        # 27. Invalid IPC handoff run
         $idx++; & $makeSynthRun $idx "S2a" "main_invalid_handoff" "gpu" "0" "minimum_power" "d3d11va+cpu_readback" 0.1 10.0 0.0 10.0 0.0 $false "ipc_handoff_to_existing_daemon" $false 0.0 $false 0
 
         $res = Invoke-BundleAnalysis $tmpRoot $tmpRoot 0.0 29.5
