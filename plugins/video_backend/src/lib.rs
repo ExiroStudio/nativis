@@ -490,6 +490,50 @@ impl Drop for VaapiScaleGraph {
     }
 }
 
+fn parse_experiment_hw_pool_size(raw: Option<&str>) -> Option<usize> {
+    let trimmed = raw?.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let val = trimmed.parse::<usize>().ok()?;
+    if val == 0 {
+        return None;
+    }
+    Some(val.min(127))
+}
+
+fn estimate_min_safe_hw_pool(refs: i32, has_b_frames: i32) -> usize {
+    let r = refs.max(1) as usize;
+    let b = if has_b_frames > 0 {
+        has_b_frames as usize
+    } else {
+        0
+    };
+    (4 + r + b).max(6)
+}
+
+fn should_apply_experiment_pool_override(
+    requested: Option<usize>,
+    min_safe: usize,
+    unsafe_allowed: bool,
+) -> Option<usize> {
+    let n = requested?;
+    if n < min_safe && !unsafe_allowed {
+        None
+    } else {
+        Some(n)
+    }
+}
+
+fn experiment_hw_pool_config_from_env() -> (Option<usize>, bool) {
+    let raw = std::env::var("NATIVIS_EXPERIMENT_HW_POOL_SIZE").ok();
+    let size = parse_experiment_hw_pool_size(raw.as_deref());
+    let unsafe_allowed = std::env::var("NATIVIS_EXPERIMENT_UNSAFE")
+        .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
+        .unwrap_or(false);
+    (size, unsafe_allowed)
+}
+
 struct HardwareDecodeState {
     device: *mut ffi::AVBufferRef,
     pixel_format: ffi::AVPixelFormat,
@@ -499,6 +543,8 @@ struct HardwareDecodeState {
     #[cfg_attr(not(target_os = "windows"), allow(dead_code))]
     generation: u64,
     counters: Arc<StreamTraceCounters>,
+    experiment_pool_size: Option<usize>,
+    experiment_unsafe: bool,
 }
 
 impl Drop for HardwareDecodeState {
@@ -633,6 +679,81 @@ unsafe extern "C" fn select_hardware_format(
         let mut candidate = formats;
         while *candidate != ffi::AVPixelFormat::AV_PIX_FMT_NONE {
             if *candidate == state.pixel_format {
+                if let Some(requested_pool) = state.experiment_pool_size {
+                    let min_safe =
+                        estimate_min_safe_hw_pool((*context).refs, (*context).has_b_frames);
+                    if let Some(target_pool) = should_apply_experiment_pool_override(
+                        Some(requested_pool),
+                        min_safe,
+                        state.experiment_unsafe,
+                    ) {
+                        if !(*context).hw_device_ctx.is_null() {
+                            let mut frames_ref: *mut ffi::AVBufferRef = std::ptr::null_mut();
+                            let rc = ffi::avcodec_get_hw_frames_parameters(
+                                context,
+                                (*context).hw_device_ctx,
+                                state.pixel_format,
+                                &mut frames_ref,
+                            );
+                            if rc == 0 && !frames_ref.is_null() {
+                                let fc = (*frames_ref).data as *mut ffi::AVHWFramesContext;
+                                if !fc.is_null() && (*fc).initial_pool_size > 0 {
+                                    let default_pool = (*fc).initial_pool_size;
+                                    (*fc).initial_pool_size = target_pool as std::os::raw::c_int;
+                                    let init_rc = ffi::av_hwframe_ctx_init(frames_ref);
+                                    if init_rc == 0 {
+                                        warn!(
+                                            "[NATIVIS EXPERIMENT] NATIVIS_EXPERIMENT_HW_POOL_SIZE={} overriding default initial_pool_size={} (min_safe_est={}, unsafe={}, shared={})",
+                                            target_pool,
+                                            default_pool,
+                                            min_safe,
+                                            state.experiment_unsafe,
+                                            state.is_shared_device
+                                        );
+                                        if nativis_core::frame_trace::is_enabled() {
+                                            nativis_core::frame_trace::record_comment(format!(
+                                                "experiment_hw_pool_size requested={} applied={} default={} min_safe_est={} unsafe={}",
+                                                requested_pool,
+                                                target_pool,
+                                                default_pool,
+                                                min_safe,
+                                                state.experiment_unsafe
+                                            ));
+                                        }
+                                        ffi::av_buffer_unref(&mut (*context).hw_frames_ctx);
+                                        (*context).hw_frames_ctx = frames_ref;
+                                    } else {
+                                        warn!(
+                                            "[NATIVIS EXPERIMENT] av_hwframe_ctx_init failed for pool={} (code={}); falling back to default pool",
+                                            target_pool, init_rc
+                                        );
+                                        state
+                                            .counters
+                                            .decoder_errors
+                                            .fetch_add(1, Ordering::Relaxed);
+                                        ffi::av_buffer_unref(&mut frames_ref);
+                                    }
+                                } else {
+                                    warn!(
+                                        "[NATIVIS EXPERIMENT] hw backend reports dynamic pool (initial_pool_size=0); pool override {} not applicable",
+                                        target_pool
+                                    );
+                                    ffi::av_buffer_unref(&mut frames_ref);
+                                }
+                            } else {
+                                warn!(
+                                    "[NATIVIS EXPERIMENT] avcodec_get_hw_frames_parameters failed (code={}); falling back to default pool",
+                                    rc
+                                );
+                            }
+                        }
+                    } else {
+                        warn!(
+                            "[NATIVIS EXPERIMENT] ignoring NATIVIS_EXPERIMENT_HW_POOL_SIZE={} (< estimated min_safe={}; set NATIVIS_EXPERIMENT_UNSAFE=1 to force)",
+                            requested_pool, min_safe
+                        );
+                    }
+                }
                 return state.pixel_format;
             }
             candidate = candidate.add(1);
@@ -655,6 +776,7 @@ fn configure_hardware_decoder(
     if preference == DecodePreference::Software {
         return Ok(None);
     }
+    let (experiment_pool_size, experiment_unsafe) = experiment_hw_pool_config_from_env();
 
     unsafe {
         let codec = ffi::avcodec_find_decoder((*context.as_ptr()).codec_id);
@@ -721,6 +843,8 @@ fn configure_hardware_decoder(
                                             is_shared_device: true,
                                             generation: gpu.generation,
                                             counters: Arc::clone(counters),
+                                            experiment_pool_size,
+                                            experiment_unsafe,
                                         });
                                         let raw_context = context.as_mut_ptr();
                                         (*raw_context).hw_device_ctx = decoder_device;
@@ -843,6 +967,8 @@ fn configure_hardware_decoder(
                     is_shared_device: false,
                     generation: 0,
                     counters: Arc::clone(counters),
+                    experiment_pool_size,
+                    experiment_unsafe,
                 });
                 let raw_context = context.as_mut_ptr();
                 (*raw_context).hw_device_ctx = decoder_device;
@@ -1853,7 +1979,17 @@ fn decoder_thread(
                     continue;
                 }
 
-                while decoder.receive_frame(&mut raw).is_ok() {
+                loop {
+                    match decoder.receive_frame(&mut raw) {
+                        Ok(()) => {}
+                        Err(ffmpeg::Error::Eof) => break,
+                        Err(ffmpeg::Error::Other { errno }) if errno == ffi::EAGAIN => break,
+                        Err(e) => {
+                            counters.decoder_errors.fetch_add(1, Ordering::Relaxed);
+                            warn!("[NATIVIS DECODE] receive_frame error: {}", e);
+                            break;
+                        }
+                    }
                     let t_decode_done = Instant::now();
                     let trace_on = nativis_core::frame_trace::is_enabled();
                     let t_decode_done_ticks = if trace_on {
@@ -3076,6 +3212,32 @@ mod tests {
         assert_eq!(
             no_downscale_reason_label(DownscalePreference::Off, false, would_scale, false),
             "NATIVIS_VIDEO_DOWNSCALE=off"
+        );
+    }
+
+    #[test]
+    fn test_experiment_hw_pool_size_parsing_and_safety_gate() {
+        assert_eq!(parse_experiment_hw_pool_size(None), None);
+        assert_eq!(parse_experiment_hw_pool_size(Some("")), None);
+        assert_eq!(parse_experiment_hw_pool_size(Some("0")), None);
+        assert_eq!(parse_experiment_hw_pool_size(Some("bad")), None);
+        assert_eq!(parse_experiment_hw_pool_size(Some("12")), Some(12));
+        assert_eq!(parse_experiment_hw_pool_size(Some("999")), Some(127));
+
+        let min_safe = estimate_min_safe_hw_pool(4, 2);
+        assert_eq!(min_safe, 10);
+        assert_eq!(
+            should_apply_experiment_pool_override(Some(12), min_safe, false),
+            Some(12)
+        );
+        // Below DPB requires NATIVIS_EXPERIMENT_UNSAFE=1
+        assert_eq!(
+            should_apply_experiment_pool_override(Some(6), min_safe, false),
+            None
+        );
+        assert_eq!(
+            should_apply_experiment_pool_override(Some(6), min_safe, true),
+            Some(6)
         );
     }
 }
