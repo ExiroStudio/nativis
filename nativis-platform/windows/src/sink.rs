@@ -120,8 +120,16 @@ fn query_windows_process_mem() -> nativis_core::frame_trace::OsMemSample {
         {
             sample.working_set_bytes = Some(ex2.WorkingSetSize as u64);
             sample.private_bytes = Some(ex2.PrivateUsage as u64);
-            sample.private_ws_bytes =
-                (ex2.PrivateWorkingSetSize > 0).then_some(ex2.PrivateWorkingSetSize as u64);
+            if ex2.PrivateWorkingSetSize > 0 {
+                sample.private_ws_bytes = Some(ex2.PrivateWorkingSetSize as u64);
+            } else {
+                static EX2_ZERO_LOGGED: std::sync::Once = std::sync::Once::new();
+                EX2_ZERO_LOGGED.call_once(|| {
+                    tracing::info!(
+                        "GetProcessMemoryInfo(EX2) returned PrivateWorkingSetSize=0 (expected on Windows builds before 22621.2361 / Sept 2023 CU); leaving os_private_ws_bytes empty"
+                    );
+                });
+            }
             return sample;
         }
 

@@ -59,7 +59,6 @@ fn create_platform() -> Box<dyn Platform> {
 
 fn main() -> Result<()> {
     tracing_subscriber::fmt::init();
-    nativis_core::frame_trace::init_from_env();
 
     let args: Vec<String> = std::env::args().collect();
 
@@ -71,9 +70,17 @@ fn main() -> Result<()> {
         return Ok(());
     }
 
-    // 2. CLI commands
+    // 2. CLI commands (client/query commands must NEVER initialize or truncate NATIVIS_FRAME_TRACE)
     if args.len() > 1 {
         match args[1].as_str() {
+            "--version" | "-V" | "version" => {
+                println!(
+                    "nativis {} ({})",
+                    env!("CARGO_PKG_VERSION"),
+                    nativis_core::frame_trace::git_commit()
+                );
+                return Ok(());
+            }
             "status" => {
                 if is_daemon_running() {
                     match send_command(&IpcCommand::GetStatus) {
@@ -150,6 +157,7 @@ fn main() -> Result<()> {
                 println!("  nativis resume          Resume live playback");
                 println!("  nativis stop            Stop background daemon");
                 println!("  nativis restart         Restart background daemon");
+                println!("  nativis --version       Show binary version and git commit");
                 println!("  nativis --help          Show this help message");
                 return Ok(());
             }
@@ -251,6 +259,7 @@ fn ensure_daemon_running(default_wallpaper: Option<&str>) -> Result<()> {
 
 /// Runs the Nativis engine daemon with IPC listener and dynamic wallpaper orchestrator.
 fn run_daemon(initial_wallpaper: Option<&str>) -> Result<()> {
+    nativis_core::frame_trace::init_from_env();
     info!("Bootstrapping Nativis Daemon Engine...");
 
     let resources = Arc::new(ResourceManager::new());
@@ -707,6 +716,7 @@ fn handle_ipc_command(
 /// Running the heavy decoder (FFmpeg) in a worker process allows 100% of decoder
 /// memory (100–400 MB anon heap) to be immediately reclaimed by the OS upon exit.
 fn run_decode_worker(media_path: &str) -> Result<()> {
+    nativis_core::frame_trace::init_from_env();
     info!(
         "Starting Nativis out-of-process decode worker for '{}'",
         media_path
@@ -741,6 +751,7 @@ fn run_decode_worker(media_path: &str) -> Result<()> {
 
     info!("Worker received termination command / EOF. Closing backend and returning RAM to OS...");
     backend.close();
+    nativis_core::frame_trace::flush_and_shutdown();
     info!("Decode worker terminated cleanly.");
     Ok(())
 }

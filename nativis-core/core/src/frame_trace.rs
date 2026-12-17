@@ -108,6 +108,12 @@ impl TraceRing {
         }
     }
 
+    pub fn send_shutdown(&self) -> bool {
+        self.tx
+            .send_timeout(TraceEvent::Shutdown, std::time::Duration::from_secs(2))
+            .is_ok()
+    }
+
     pub fn dropped_records(&self) -> u64 {
         self.dropped.load(Ordering::Relaxed)
     }
@@ -116,7 +122,14 @@ impl TraceRing {
 pub struct FrameTraceHandle {
     ring: TraceRing,
     os_sample_interval: u64,
-    _writer_thread: Option<std::thread::JoinHandle<()>>,
+    writer_thread: std::sync::Mutex<Option<std::thread::JoinHandle<()>>>,
+}
+
+/// Returns the build's short git commit SHA if available at compile time.
+pub fn git_commit() -> &'static str {
+    option_env!("NATIVIS_GIT_COMMIT")
+        .or(option_env!("NATIVIS_GIT_SHA"))
+        .unwrap_or("unknown")
 }
 
 #[inline(always)]
@@ -307,8 +320,14 @@ pub fn record_release(resource_id: u64) {
 }
 
 pub fn flush_and_shutdown() {
+    TRACE_ENABLED.store(false, Ordering::Release);
     if let Some(Some(h)) = TRACER.get() {
-        let _ = h.ring.try_send(TraceEvent::Shutdown);
+        let _ = h.ring.send_shutdown();
+        if let Ok(mut guard) = h.writer_thread.lock() {
+            if let Some(join) = guard.take() {
+                let _ = join.join();
+            }
+        }
     }
 }
 
@@ -327,7 +346,7 @@ fn start_file_tracer(path: &Path, os_sample_interval: u64) -> std::io::Result<Fr
         .unwrap_or(0);
     let anchor_ticks = now_ticks();
     let freq_hz = counter_freq_hz();
-    let git_commit = option_env!("NATIVIS_GIT_SHA").unwrap_or("unknown");
+    let git_commit = git_commit();
     let platform = std::env::consts::OS;
 
     let env_val = |k: &str| std::env::var(k).unwrap_or_else(|_| "unset".to_string());
@@ -360,7 +379,7 @@ fn start_file_tracer(path: &Path, os_sample_interval: u64) -> std::io::Result<Fr
     Ok(FrameTraceHandle {
         ring,
         os_sample_interval,
-        _writer_thread: Some(join),
+        writer_thread: std::sync::Mutex::new(Some(join)),
     })
 }
 
@@ -578,5 +597,29 @@ mod tests {
         assert_eq!(cols[20], "10368000"); // accounted_live_bytes = 3110400 + 3110400 + 4147200
         assert_eq!(cols[22], "120000000"); // os_private_bytes
         assert_eq!(cols[25], "300000000"); // gpu_nonlocal_bytes
+    }
+
+    #[test]
+    fn file_tracer_shutdown_joins_writer_and_flushes() {
+        let dir = std::env::temp_dir().join(format!(
+            "nativis_ft_join_test_{}_{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        let path = dir.join("trace.csv");
+        let handle = start_file_tracer(&path, 1).expect("start_file_tracer");
+        handle
+            .ring
+            .try_send(TraceEvent::Comment("test_event_1".into()));
+        assert!(handle.ring.send_shutdown());
+        if let Ok(mut guard) = handle.writer_thread.lock() {
+            if let Some(join) = guard.take() {
+                join.join().expect("join writer thread");
+            }
+        }
+        let body = std::fs::read_to_string(&path).expect("read trace");
+        assert!(body.contains("# schema=1"));
+        assert!(body.contains("# test_event_1"));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
