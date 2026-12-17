@@ -61,11 +61,47 @@ while [ $# -gt 0 ]; do
     esac
 done
 
+USE_FLATPAK_REF=""
+mkdir -p "$OUT_DIR"
+OUT_DIR="$(readlink -f "$OUT_DIR")"
+
+run_ffmpeg() {
+    if [ -n "$USE_FLATPAK_REF" ]; then
+        flatpak run --filesystem=host --device=dri --command=ffmpeg "$USE_FLATPAK_REF" -nostdin "$@" </dev/null
+    else
+        "$FFMPEG_BIN" -nostdin "$@" </dev/null
+    fi
+}
+
+run_ffprobe() {
+    if [ -n "$USE_FLATPAK_REF" ]; then
+        flatpak run --filesystem=host --device=dri --command=ffprobe "$USE_FLATPAK_REF" "$@" </dev/null
+    else
+        "$FFPROBE_BIN" "$@" </dev/null
+    fi
+}
+
+detect_flatpak_ffmpeg() {
+    command -v flatpak >/dev/null 2>&1 || return 1
+    local rt
+    for rt in $(flatpak list --runtime --columns=ref 2>/dev/null | grep -E '^(org\.kde\.Platform|org\.freedesktop\.Platform)/' || true); do
+        if timeout 8 flatpak run --filesystem=host --device=dri --command=ffmpeg "$rt" -nostdin -version </dev/null >/dev/null 2>&1; then
+            printf '%s\n' "$rt"
+            return 0
+        fi
+    done
+    return 1
+}
+
 if ! command -v "$FFMPEG_BIN" >/dev/null 2>&1; then
-    echo "ERROR: ffmpeg binary not found: $FFMPEG_BIN" >&2
-    exit 1
+    USE_FLATPAK_REF="$(detect_flatpak_ffmpeg || true)"
+    if [ -z "$USE_FLATPAK_REF" ]; then
+        echo "ERROR: ffmpeg binary not found: $FFMPEG_BIN" >&2
+        exit 1
+    fi
+    echo "WARN: '$FFMPEG_BIN' not in PATH; using Flatpak runtime $USE_FLATPAK_REF" >&2
 fi
-if ! command -v "$FFPROBE_BIN" >/dev/null 2>&1; then
+if [ -z "$USE_FLATPAK_REF" ] && ! command -v "$FFPROBE_BIN" >/dev/null 2>&1; then
     echo "ERROR: ffprobe binary not found: $FFPROBE_BIN" >&2
     exit 1
 fi
@@ -76,7 +112,7 @@ fi
 
 SOURCE_NOTE=""
 can_decode_file() {
-    "$FFMPEG_BIN" -hide_banner -v error -t 0.1 -i "$1" -f null - >/dev/null 2>&1
+    run_ffmpeg -hide_banner -v error -t 0.1 -i "$1" -f null - >/dev/null 2>&1
 }
 
 if [ "$SRC_EXPLICIT" -eq 1 ]; then
@@ -84,21 +120,58 @@ if [ "$SRC_EXPLICIT" -eq 1 ]; then
         echo "ERROR: --src file does not exist: $SRC" >&2
         exit 1
     fi
+    SRC="$(readlink -f "$SRC")"
     if ! can_decode_file "$SRC"; then
-        echo "ERROR: $FFMPEG_BIN cannot decode --src '$SRC' (missing decoder)." >&2
-        exit 1
+        if [ -z "$USE_FLATPAK_REF" ]; then
+            FP_REF="$(detect_flatpak_ffmpeg || true)"
+            if [ -n "$FP_REF" ] && timeout 10 flatpak run --filesystem=host --device=dri --command=ffmpeg "$FP_REF" -nostdin -hide_banner -v error -t 0.1 -i "$SRC" -f null - </dev/null >/dev/null 2>&1; then
+                echo "WARN: host $FFMPEG_BIN cannot decode '$SRC' (missing decoder); switching to Flatpak FFmpeg runtime '$FP_REF'." >&2
+                USE_FLATPAK_REF="$FP_REF"
+                SOURCE_NOTE="decoded_via_flatpak:$FP_REF"
+            fi
+        fi
+    fi
+    if ! can_decode_file "$SRC"; then
+        SRC_DIR="$(dirname "$SRC")"
+        FALLBACK_SRC=""
+        for cand in "${SRC_DIR}/ronova.mp4" "${SRC_DIR}/arlenchino.mp4"; do
+            if [ -f "$cand" ] && [ "$cand" != "$SRC" ] && can_decode_file "$cand"; then
+                FALLBACK_SRC="$cand"
+                break
+            fi
+        done
+        if [ -n "$FALLBACK_SRC" ]; then
+            echo "WARN: '$SRC' cannot be decoded by host $FFMPEG_BIN; falling back to real 4K source '$FALLBACK_SRC'." >&2
+            SOURCE_NOTE="$(basename "$SRC") undecodable by host ffmpeg; used real 4K fallback $(basename "$FALLBACK_SRC")"
+            SRC="$FALLBACK_SRC"
+        else
+            echo "ERROR: $FFMPEG_BIN cannot decode --src '$SRC' (missing decoder) and no fallback source found." >&2
+            exit 1
+        fi
     fi
 else
-    if [ -f "video4k.mp4" ] && can_decode_file "video4k.mp4"; then
-        SRC="video4k.mp4"
-    else
+    if [ -f "video4k.mp4" ]; then
+        SRC_CAND="$(readlink -f "video4k.mp4")"
+        if can_decode_file "$SRC_CAND"; then
+            SRC="$SRC_CAND"
+        else
+            FP_REF="$(detect_flatpak_ffmpeg || true)"
+            if [ -n "$FP_REF" ] && timeout 10 flatpak run --filesystem=host --device=dri --command=ffmpeg "$FP_REF" -nostdin -hide_banner -v error -t 0.1 -i "$SRC_CAND" -f null - </dev/null >/dev/null 2>&1; then
+                echo "WARN: host $FFMPEG_BIN cannot decode 'video4k.mp4'; using Flatpak FFmpeg runtime '$FP_REF'." >&2
+                USE_FLATPAK_REF="$FP_REF"
+                SOURCE_NOTE="decoded_via_flatpak:$FP_REF"
+                SRC="$SRC_CAND"
+            fi
+        fi
+    fi
+    if [ -z "$SRC" ]; then
         if [ -f "video4k.mp4" ]; then
             echo "WARN: video4k.mp4 cannot be decoded by $FFMPEG_BIN (e.g., stripped distro build lacks HEVC decoder); checking fallback 4K sources..." >&2
             SOURCE_NOTE="video4k.mp4 undecodable by host ffmpeg; used real 4K fallback"
         fi
         for cand in ronova.mp4 arlenchino.mp4; do
-            if [ -f "$cand" ] && can_decode_file "$cand"; then
-                SRC="$cand"
+            if [ -f "$cand" ] && can_decode_file "$(readlink -f "$cand")"; then
+                SRC="$(readlink -f "$cand")"
                 echo "WARN: selected fallback source clip: $SRC" >&2
                 break
             fi
@@ -112,7 +185,7 @@ if [ -z "$SRC" ] || [ ! -f "$SRC" ]; then
 fi
 
 # Probe source fps
-SRC_FPS_RAW="$("$FFPROBE_BIN" -v error -select_streams v:0 -show_entries stream=avg_frame_rate -of default=nw=1:nk=1 "$SRC" | head -n 1 || echo "30/1")"
+SRC_FPS_RAW="$(run_ffprobe -v error -select_streams v:0 -show_entries stream=avg_frame_rate -of default=nw=1:nk=1 "$SRC" | head -n 1 || echo "30/1")"
 SRC_FPS="$(python3 -c '
 s = "'"$SRC_FPS_RAW"'"
 if "/" in s:
@@ -132,7 +205,7 @@ if [ -z "$VAAPI_DEV" ]; then
     done
 fi
 
-ENCODERS_TXT="$("$FFMPEG_BIN" -hide_banner -encoders 2>/dev/null || true)"
+ENCODERS_TXT="$(run_ffmpeg -hide_banner -encoders 2>/dev/null || true)"
 has_encoder() {
     echo "$ENCODERS_TXT" | grep -qE "[[:space:]]$1([[:space:]]|\$)"
 }
@@ -141,7 +214,7 @@ can_use_vaapi_encoder() {
     local enc="$1"
     [ -n "$VAAPI_DEV" ] || return 1
     has_encoder "$enc" || return 1
-    "$FFMPEG_BIN" -hide_banner -v error -vaapi_device "$VAAPI_DEV" \
+    run_ffmpeg -hide_banner -v error -vaapi_device "$VAAPI_DEV" \
         -f lavfi -i "color=c=black:s=256x256:d=0.1" \
         -vf "format=nv12,hwupload" -c:v "$enc" -frames:v 2 -f null - >/dev/null 2>&1
 }
@@ -212,7 +285,7 @@ record_variant() {
         size_bytes="$(stat -c %s "$full_path" 2>/dev/null || stat -f %z "$full_path")"
     fi
     local probe_json
-    probe_json="$("$FFPROBE_BIN" -v error -select_streams v:0 -show_entries stream=codec_name,profile,level,pix_fmt,width,height,r_frame_rate,avg_frame_rate,bit_rate,duration -show_entries format=bit_rate,duration -of json "$full_path" 2>/dev/null || echo '{}')"
+    probe_json="$(run_ffprobe -v error -select_streams v:0 -show_entries stream=codec_name,profile,level,pix_fmt,width,height,r_frame_rate,avg_frame_rate,bit_rate,duration -show_entries format=bit_rate,duration -of json "$full_path" 2>/dev/null || echo '{}')"
     python3 -c '
 import json, sys
 vid, fname, sha, size_b, hw_exp, note, probe_raw = sys.argv[1:8]
@@ -283,12 +356,12 @@ encode_variant() {
             fi
             echo "ENCODE: $fname via $H264_ENC ..."
             if [ "$H264_MODE" = "sw" ]; then
-                "$FFMPEG_BIN" -y -hide_banner -v warning -t "$DURATION" -i "$SRC" \
+                run_ffmpeg -y -hide_banner -v warning -t "$DURATION" -i "$SRC" \
                     -an -vf "fps=${fps},scale=${w}:${h}:flags=lanczos,format=yuv420p" \
                     -c:v libx264 -preset medium -crf 19 -pix_fmt yuv420p \
                     -movflags +faststart "$out_path"
             else
-                "$FFMPEG_BIN" -y -hide_banner -v warning -vaapi_device "$VAAPI_DEV" \
+                run_ffmpeg -y -hide_banner -v warning -vaapi_device "$VAAPI_DEV" \
                     -t "$DURATION" -i "$SRC" \
                     -an -vf "fps=${fps},scale=${w}:${h}:flags=lanczos,format=nv12,hwupload" \
                     -c:v h264_vaapi -qp 20 -movflags +faststart "$out_path"
@@ -303,14 +376,14 @@ encode_variant() {
             if [ "$HEVC_MODE" = "sw" ]; then
                 local pfmt="yuv420p"
                 [ "$bits" = "10" ] && pfmt="yuv420p10le"
-                "$FFMPEG_BIN" -y -hide_banner -v warning -t "$DURATION" -i "$SRC" \
+                run_ffmpeg -y -hide_banner -v warning -t "$DURATION" -i "$SRC" \
                     -an -vf "fps=${fps},scale=${w}:${h}:flags=lanczos,format=${pfmt}" \
                     -c:v libx265 -preset medium -crf 21 -tag:v hvc1 \
                     -movflags +faststart "$out_path"
             else
                 local vfmt="nv12"
                 [ "$bits" = "10" ] && vfmt="p010le"
-                "$FFMPEG_BIN" -y -hide_banner -v warning -vaapi_device "$VAAPI_DEV" \
+                run_ffmpeg -y -hide_banner -v warning -vaapi_device "$VAAPI_DEV" \
                     -t "$DURATION" -i "$SRC" \
                     -an -vf "fps=${fps},scale=${w}:${h}:flags=lanczos,format=${vfmt},hwupload" \
                     -c:v hevc_vaapi -qp 22 -tag:v hvc1 -movflags +faststart "$out_path"
@@ -322,7 +395,7 @@ encode_variant() {
                 return 0
             fi
             echo "ENCODE: $fname via $VP9_ENC ..."
-            "$FFMPEG_BIN" -y -hide_banner -v warning -t "$DURATION" -i "$SRC" \
+            run_ffmpeg -y -hide_banner -v warning -t "$DURATION" -i "$SRC" \
                 -an -vf "fps=${fps},scale=${w}:${h}:flags=lanczos,format=yuv420p" \
                 -c:v libvpx-vp9 -b:v 10M -crf 26 -deadline good -cpu-used 4 -row-mt 1 \
                 -movflags +faststart "$out_path"
@@ -334,11 +407,11 @@ encode_variant() {
             fi
             echo "ENCODE: $fname via $AV1_ENC ..."
             if [ "$AV1_ENC" = "libsvtav1" ]; then
-                "$FFMPEG_BIN" -y -hide_banner -v warning -t "$DURATION" -i "$SRC" \
+                run_ffmpeg -y -hide_banner -v warning -t "$DURATION" -i "$SRC" \
                     -an -vf "fps=${fps},scale=${w}:${h}:flags=lanczos,format=yuv420p" \
                     -c:v libsvtav1 -preset 8 -crf 30 -movflags +faststart "$out_path"
             else
-                "$FFMPEG_BIN" -y -hide_banner -v warning -t "$DURATION" -i "$SRC" \
+                run_ffmpeg -y -hide_banner -v warning -t "$DURATION" -i "$SRC" \
                     -an -vf "fps=${fps},scale=${w}:${h}:flags=lanczos,format=yuv420p" \
                     -c:v libaom-av1 -cpu-used 6 -crf 30 -row-mt 1 -movflags +faststart "$out_path"
             fi
