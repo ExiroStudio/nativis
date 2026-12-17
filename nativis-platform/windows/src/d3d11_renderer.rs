@@ -186,6 +186,16 @@ struct SwapChainOutput {
 }
 
 #[cfg(windows)]
+#[derive(Default)]
+struct PresentMonitorAccum {
+    calls: u64,
+    new_frames: u64,
+    repeats: u64,
+    sync_interval: u32,
+    block_us: Vec<u64>,
+}
+
+#[cfg(windows)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum LastDrawKind {
     None,
@@ -338,6 +348,8 @@ pub struct D3D11Renderer {
 
     last_draw_kind: LastDrawKind,
     generation: u64,
+    present_stats: Vec<PresentMonitorAccum>,
+    present_window_start: std::time::Instant,
 }
 
 #[cfg(windows)]
@@ -522,6 +534,7 @@ impl D3D11Renderer {
                 outputs.len()
             );
 
+            let out_len = outputs.len();
             Ok(Self {
                 device,
                 context,
@@ -548,6 +561,10 @@ impl D3D11Renderer {
                 last_zero_copy_h: 0,
                 last_draw_kind: LastDrawKind::None,
                 generation,
+                present_stats: (0..out_len)
+                    .map(|_| PresentMonitorAccum::default())
+                    .collect(),
+                present_window_start: std::time::Instant::now(),
             })
         }
     }
@@ -596,11 +613,17 @@ impl D3D11Renderer {
                             let name = String::from_utf16_lossy(&desc.Description)
                                 .trim_matches('\0')
                                 .replace(' ', "_");
+                            let luid_hi = desc.AdapterLuid.HighPart as u32;
+                            let luid_lo = desc.AdapterLuid.LowPart;
+                            let luid = (u64::from(luid_hi) << 32) | u64::from(luid_lo);
                             nativis_core::frame_trace::record_comment(format!(
-                                "dxgi_adapter name={} vendor_id=0x{:04X} device_id=0x{:04X} dedicated_vram_bytes={} shared_sys_bytes={}",
+                                "dxgi_adapter name={} vendor_id=0x{:04X} device_id=0x{:04X} luid=0x{:016X} luid_hi=0x{:08X} luid_lo=0x{:08X} dedicated_vram_bytes={} shared_sys_bytes={}",
                                 name,
                                 desc.VendorId,
                                 desc.DeviceId,
+                                luid,
+                                luid_hi,
+                                luid_lo,
                                 desc.DedicatedVideoMemory,
                                 desc.SharedSystemMemory
                             ));
@@ -809,7 +832,7 @@ impl D3D11Renderer {
         unsafe {
             self.draw_pipeline(self.last_draw_kind)?;
         }
-        self.present()
+        self.present_frame(false)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1082,16 +1105,60 @@ impl D3D11Renderer {
     }
 
     pub fn present(&mut self) -> Result<()> {
+        self.present_frame(true)
+    }
+
+    pub fn present_frame(&mut self, is_new_frame: bool) -> Result<()> {
+        let trace_on = nativis_core::frame_trace::is_enabled();
+        if self.present_stats.len() != self.outputs.len() {
+            self.present_stats
+                .resize_with(self.outputs.len(), PresentMonitorAccum::default);
+        }
         unsafe {
             // Sync to VSync once on output 0, then flip secondary outputs immediately
             // so multi-monitor systems do not block N * 16.6ms sequentially.
             for (idx, out) in self.outputs.iter().enumerate() {
                 let sync_interval = if idx == 0 { 1 } else { 0 };
+                let t0 = if trace_on {
+                    Some(std::time::Instant::now())
+                } else {
+                    None
+                };
                 out.swap_chain
                     .Present(sync_interval, DXGI_PRESENT(0))
                     .ok()
                     .with_context(|| format!("SwapChain Present failed on output {}", idx))?;
+                if let Some(started) = t0 {
+                    let acc = &mut self.present_stats[idx];
+                    acc.calls += 1;
+                    if is_new_frame {
+                        acc.new_frames += 1;
+                    } else {
+                        acc.repeats += 1;
+                    }
+                    acc.sync_interval = sync_interval;
+                    acc.block_us.push(started.elapsed().as_micros() as u64);
+                }
             }
+        }
+        if trace_on && self.present_window_start.elapsed() >= std::time::Duration::from_secs(1) {
+            let t_ticks = nativis_core::frame_trace::now_ticks();
+            for (idx, acc) in self.present_stats.iter_mut().enumerate() {
+                if acc.calls > 0 {
+                    acc.block_us.sort_unstable();
+                    let p50 = nativis_core::frame_trace::percentile_u64(&acc.block_us, 0.50);
+                    let p99 = nativis_core::frame_trace::percentile_u64(&acc.block_us, 0.99);
+                    nativis_core::frame_trace::record_comment(format!(
+                        "present_stats t={} monitor={} calls={} new={} repeat={} block_us_p50={} block_us_p99={} sync_interval={}",
+                        t_ticks, idx, acc.calls, acc.new_frames, acc.repeats, p50, p99, acc.sync_interval
+                    ));
+                    acc.calls = 0;
+                    acc.new_frames = 0;
+                    acc.repeats = 0;
+                    acc.block_us.clear();
+                }
+            }
+            self.present_window_start = std::time::Instant::now();
         }
         Ok(())
     }

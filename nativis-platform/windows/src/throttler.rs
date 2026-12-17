@@ -59,6 +59,7 @@ pub struct ThrottlerState {
     pub reason: AtomicU8,
     pub display_off: AtomicBool,
     pub session_locked: AtomicBool,
+    pub pending_resume_trace: AtomicBool,
     pub wallpaper_hwnd: AtomicIsize,
     pub progman_hwnd: AtomicIsize,
     pub workerw_hwnd: AtomicIsize,
@@ -72,6 +73,7 @@ impl ThrottlerState {
             reason: AtomicU8::new(PauseReason::None as u8),
             display_off: AtomicBool::new(false),
             session_locked: AtomicBool::new(false),
+            pending_resume_trace: AtomicBool::new(false),
             wallpaper_hwnd: AtomicIsize::new(wallpaper_hwnd),
             progman_hwnd: AtomicIsize::new(progman_hwnd),
             workerw_hwnd: AtomicIsize::new(workerw_hwnd),
@@ -84,10 +86,18 @@ impl ThrottlerState {
         self.reason.store(new_reason as u8, Ordering::SeqCst);
 
         if !prev_paused {
+            self.pending_resume_trace.store(false, Ordering::Release);
             info!(
                 "Throttler: Desktop rendering PAUSED (reason: {:?})",
                 new_reason
             );
+            if nativis_core::frame_trace::is_enabled() {
+                nativis_core::frame_trace::record_comment(format!(
+                    "throttler event=pause reason={:?} t={}",
+                    new_reason,
+                    nativis_core::frame_trace::now_ticks()
+                ));
+            }
             // Notify conductor directly so orchestrator loop can block with 0.00% CPU
             if let Some(ref sender) = *self.event_sender.read() {
                 let _ = sender.send(PlatformEvent::Pause);
@@ -108,6 +118,13 @@ impl ThrottlerState {
 
         if prev_paused {
             info!("Throttler: Desktop rendering RESUMED");
+            if nativis_core::frame_trace::is_enabled() {
+                self.pending_resume_trace.store(true, Ordering::Release);
+                nativis_core::frame_trace::record_comment(format!(
+                    "throttler event=resume reason=None t={}",
+                    nativis_core::frame_trace::now_ticks()
+                ));
+            }
             // Notify conductor to resume media loop and re-present last frame
             if let Some(ref sender) = *self.event_sender.read() {
                 let _ = sender.send(PlatformEvent::Resume);
@@ -290,6 +307,12 @@ impl Throttler {
 
     pub fn evaluate(&self) {
         self.state.evaluate();
+    }
+
+    pub fn take_pending_resume_trace(&self) -> bool {
+        self.state
+            .pending_resume_trace
+            .swap(false, Ordering::AcqRel)
     }
 }
 

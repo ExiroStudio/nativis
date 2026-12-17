@@ -222,6 +222,8 @@ pub struct ShmSink {
     total_submit_us: u64,
     window_start: Instant,
     truncated_warned: bool,
+    trace_present_window_start: Instant,
+    trace_submit_us: Vec<u64>,
 }
 
 const METRICS_INTERVAL: u64 = 300;
@@ -244,6 +246,7 @@ impl ShmSink {
         // first frame would have frame_id = 0 = lastSeen → no signal ever emitted
         // on cold boot (where SHM didn't exist when the plugin first initialised).
         // Starting at 1 guarantees the first real frame always produces a signal.
+        let now = Instant::now();
         Ok(Self {
             name: name.to_string(),
             surface,
@@ -252,8 +255,10 @@ impl ShmSink {
             epoch: new_session_epoch(),
             submitted_frames: 0,
             total_submit_us: 0,
-            window_start: Instant::now(),
+            window_start: now,
             truncated_warned: false,
+            trace_present_window_start: now,
+            trace_submit_us: Vec::new(),
         })
     }
 }
@@ -531,6 +536,8 @@ impl FrameSink for ShmSink {
         }
 
         self.submitted_frames += 1;
+        let submit_elapsed_us = started.elapsed().as_micros() as u64;
+        self.total_submit_us += submit_elapsed_us;
         if nativis_core::frame_trace::is_enabled() {
             let t_present = nativis_core::frame_trace::now_ticks();
             let os_sample = if nativis_core::frame_trace::should_sample_os(self.frame_count) {
@@ -546,8 +553,19 @@ impl FrameSink for ShmSink {
                 renderer_live_bytes: 0,
                 os_sample,
             });
+            self.trace_submit_us.push(submit_elapsed_us);
+            if self.trace_present_window_start.elapsed() >= std::time::Duration::from_secs(1) {
+                self.trace_submit_us.sort_unstable();
+                let calls = self.trace_submit_us.len() as u64;
+                let p50 = nativis_core::frame_trace::percentile_u64(&self.trace_submit_us, 0.50);
+                let p99 = nativis_core::frame_trace::percentile_u64(&self.trace_submit_us, 0.99);
+                nativis_core::frame_trace::record_comment(format!(
+                    "present_stats t={t_present} monitor=0 calls={calls} new={calls} repeat=0 block_us_p50={p50} block_us_p99={p99} sync_interval=0"
+                ));
+                self.trace_submit_us.clear();
+                self.trace_present_window_start = Instant::now();
+            }
         }
-        self.total_submit_us += started.elapsed().as_micros() as u64;
         if self.submitted_frames.is_multiple_of(METRICS_INTERVAL) {
             let elapsed_s = self.window_start.elapsed().as_secs_f64().max(0.001);
             tracing::info!(

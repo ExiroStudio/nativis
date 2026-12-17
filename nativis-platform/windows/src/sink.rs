@@ -263,11 +263,16 @@ impl FrameSink for WindowsDirectSink {
 
             match success {
                 Some(true) => {
-                    if let Err(e) = renderer.present() {
+                    if let Err(e) = renderer.present_frame(true) {
                         warn!("D3D11 present error: {}", e);
                     }
                     if trace_on {
                         let t_present_ticks = nativis_core::frame_trace::now_ticks();
+                        if self.throttler.take_pending_resume_trace() {
+                            nativis_core::frame_trace::record_comment(format!(
+                                "first_present_after_resume t={t_present_ticks}"
+                            ));
+                        }
                         let os_sample = if nativis_core::frame_trace::should_sample_os(
                             self.trace_frame_counter,
                         ) {
@@ -299,12 +304,21 @@ impl FrameSink for WindowsDirectSink {
                 )),
                 // Resource already freed (e.g. image CpuBuffer released after the first frame):
                 // redraw from the renderer's persistent texture instead of failing silently.
-                None => renderer.re_present_last_frame().map_err(|e| {
-                    MediaError::GpuUpload(format!(
-                        "Re-present from persistent texture failed: {}",
-                        e
-                    ))
-                }),
+                None => {
+                    let res = renderer.re_present_last_frame().map_err(|e| {
+                        MediaError::GpuUpload(format!(
+                            "Re-present from persistent texture failed: {}",
+                            e
+                        ))
+                    });
+                    if res.is_ok() && trace_on && self.throttler.take_pending_resume_trace() {
+                        nativis_core::frame_trace::record_comment(format!(
+                            "first_present_after_resume t={}",
+                            nativis_core::frame_trace::now_ticks()
+                        ));
+                    }
+                    res
+                }
             }
         }
         #[cfg(not(windows))]

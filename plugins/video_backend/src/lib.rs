@@ -40,7 +40,7 @@ mod d3d11_scale;
 mod frame;
 pub mod scale;
 
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -65,6 +65,36 @@ pub use frame::DecodedFrame;
 
 // ── Instrumentation ───────────────────────────────────────────────────────────
 const METRICS_INTERVAL: u64 = 300; // log every N published frames
+
+#[derive(Default)]
+struct StreamTraceCounters {
+    decoder_errors: AtomicU64,
+    frames_dropped: AtomicU64,
+    frames_skipped: AtomicU64,
+    get_format_fallbacks: AtomicU64,
+    max_simultaneous_slices_in_flight: AtomicU64,
+}
+
+impl StreamTraceCounters {
+    fn update_max_slices_in_flight(&self, active: u64) {
+        self.max_simultaneous_slices_in_flight
+            .fetch_max(active, Ordering::Relaxed);
+    }
+
+    fn emit_trace_comment(&self) {
+        if !nativis_core::frame_trace::is_enabled() {
+            return;
+        }
+        nativis_core::frame_trace::record_comment(format!(
+            "stream_counters decoder_errors={} frames_dropped={} frames_skipped={} get_format_fallbacks={} max_simultaneous_slices_in_flight={}",
+            self.decoder_errors.load(Ordering::Relaxed),
+            self.frames_dropped.load(Ordering::Relaxed),
+            self.frames_skipped.load(Ordering::Relaxed),
+            self.get_format_fallbacks.load(Ordering::Relaxed),
+            self.max_simultaneous_slices_in_flight.load(Ordering::Relaxed),
+        ));
+    }
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum DecodePreference {
@@ -468,6 +498,7 @@ struct HardwareDecodeState {
     is_shared_device: bool,
     #[cfg_attr(not(target_os = "windows"), allow(dead_code))]
     generation: u64,
+    counters: Arc<StreamTraceCounters>,
 }
 
 impl Drop for HardwareDecodeState {
@@ -606,6 +637,10 @@ unsafe extern "C" fn select_hardware_format(
             }
             candidate = candidate.add(1);
         }
+        state
+            .counters
+            .get_format_fallbacks
+            .fetch_add(1, Ordering::Relaxed);
     }
 
     ffi::avcodec_default_get_format(context, formats)
@@ -615,6 +650,7 @@ fn configure_hardware_decoder(
     context: &mut ffmpeg::codec::context::Context,
     preference: DecodePreference,
     _gpu_device: Option<nativis_core::resource::GpuDeviceResource>,
+    counters: &Arc<StreamTraceCounters>,
 ) -> Result<Option<Box<HardwareDecodeState>>, String> {
     if preference == DecodePreference::Software {
         return Ok(None);
@@ -684,6 +720,7 @@ fn configure_hardware_decoder(
                                             device_name: "d3d11va",
                                             is_shared_device: true,
                                             generation: gpu.generation,
+                                            counters: Arc::clone(counters),
                                         });
                                         let raw_context = context.as_mut_ptr();
                                         (*raw_context).hw_device_ctx = decoder_device;
@@ -805,6 +842,7 @@ fn configure_hardware_decoder(
                     device_name,
                     is_shared_device: false,
                     generation: 0,
+                    counters: Arc::clone(counters),
                 });
                 let raw_context = context.as_mut_ptr();
                 (*raw_context).hw_device_ctx = decoder_device;
@@ -853,6 +891,7 @@ pub struct VideoBackend {
     zero_copy_frames: u64,
     readback_frames: u64,
     window_start: Instant,
+    counters: Option<Arc<StreamTraceCounters>>,
 }
 
 impl VideoBackend {
@@ -872,6 +911,7 @@ impl VideoBackend {
             zero_copy_frames: 0,
             readback_frames: 0,
             window_start: Instant::now(),
+            counters: None,
         }
     }
 }
@@ -959,9 +999,11 @@ impl MediaBackend for VideoBackend {
         // smooth playback with natural backpressure. See MEMORY_ALLOCATION.md §5.
         let (tx, rx) = bounded::<DecodedFrame>(1);
         let stop = Arc::new(AtomicBool::new(false));
+        let counters = Arc::new(StreamTraceCounters::default());
 
         self.rx = Some(rx);
         self.stop_signal = Some(Arc::clone(&stop));
+        self.counters = Some(Arc::clone(&counters));
         self.window_start = Instant::now();
 
         nativis_core::frame_trace::init_from_env();
@@ -969,7 +1011,7 @@ impl MediaBackend for VideoBackend {
         let res_clone = resources.clone();
         std::thread::Builder::new()
             .name(format!("nativis-decode:{}", path_str))
-            .spawn(move || decoder_thread(&path_str, tx, stop, res_clone))
+            .spawn(move || decoder_thread(&path_str, tx, stop, res_clone, counters))
             .map_err(|e| MediaError::Open(format!("Failed to spawn decoder thread: {}", e)))?;
 
         if let Some(age) = resources.display_bounds_age() {
@@ -1032,6 +1074,9 @@ impl MediaBackend for VideoBackend {
 
             if frame_pts <= current_pts {
                 if let Some(prev) = selected.replace(f) {
+                    if let Some(ref c) = self.counters {
+                        c.frames_dropped.fetch_add(1, Ordering::Relaxed);
+                    }
                     if let Some(mut trace) = prev.trace_info {
                         trace.resource_id = None;
                         nativis_core::frame_trace::record_decode(trace);
@@ -1047,6 +1092,9 @@ impl MediaBackend for VideoBackend {
         if drained > 1 {
             let skipped = (drained - 1) as u64;
             self.skip_count += skipped;
+            if let Some(ref c) = self.counters {
+                c.frames_skipped.fetch_add(skipped, Ordering::Relaxed);
+            }
             // Skipped frames are NEVER silent.
             warn!(
                 skipped,
@@ -1159,6 +1207,10 @@ impl MediaBackend for VideoBackend {
         // Drop Receiver → Sender in decoder thread gets Err next send → thread exits.
         self.rx = None;
 
+        if let Some(ref counters) = self.counters {
+            counters.emit_trace_comment();
+        }
+
         // Free the last registered buffer.
         if let (Some(res), Some(handle)) = (&self.resources, self.last_handle.take()) {
             res.free(handle);
@@ -1196,11 +1248,19 @@ struct TraceHwPoolInfo {
     pool_bytes: Option<u64>,
 }
 
+struct StreamMetaExtras {
+    device_model: String,
+    fps: f64,
+    container_bit_rate: i64,
+}
+
 unsafe fn emit_stream_trace_metadata(
+    decoder_ctx: *const ffi::AVCodecContext,
     raw: &ffmpeg::util::frame::video::Video,
     decode_mode: &str,
     target_w: u32,
     target_h: u32,
+    extras: &StreamMetaExtras,
 ) -> TraceHwPoolInfo {
     let avutil_ver = ffmpeg_next::util::version();
     let avutil_str = format!(
@@ -1210,6 +1270,80 @@ unsafe fn emit_stream_trace_metadata(
         avutil_ver & 0xff
     );
     let pix_fmt_name = format!("{:?}", raw.format());
+
+    let (
+        codec_name,
+        profile_str,
+        level,
+        has_b_frames,
+        refs,
+        extra_hw_frames,
+        dec_bit_rate,
+        dec_bits_raw,
+        sw_pix_fmt,
+    ) = if !decoder_ctx.is_null() {
+        let cid = (*decoder_ctx).codec_id;
+        let prof = (*decoder_ctx).profile;
+        let cname_ptr = ffi::avcodec_get_name(cid);
+        let cname = if !cname_ptr.is_null() {
+            std::ffi::CStr::from_ptr(cname_ptr)
+                .to_string_lossy()
+                .replace(' ', "_")
+        } else {
+            "unknown".to_string()
+        };
+        let pname_ptr = ffi::avcodec_profile_name(cid, prof);
+        let pname = if !pname_ptr.is_null() {
+            std::ffi::CStr::from_ptr(pname_ptr)
+                .to_string_lossy()
+                .replace(' ', "_")
+        } else {
+            prof.to_string()
+        };
+        (
+            cname,
+            pname,
+            (*decoder_ctx).level,
+            (*decoder_ctx).has_b_frames,
+            (*decoder_ctx).refs,
+            (*decoder_ctx).extra_hw_frames,
+            (*decoder_ctx).bit_rate,
+            (*decoder_ctx).bits_per_raw_sample,
+            (*decoder_ctx).sw_pix_fmt,
+        )
+    } else {
+        (
+            "unknown".to_string(),
+            "unknown".to_string(),
+            -1,
+            0,
+            0,
+            0,
+            0,
+            0,
+            ffi::AVPixelFormat::AV_PIX_FMT_NONE,
+        )
+    };
+
+    let mut bit_depth = if dec_bits_raw > 0 { dec_bits_raw } else { 0 };
+    if bit_depth == 0 {
+        let query_fmt = if sw_pix_fmt != ffi::AVPixelFormat::AV_PIX_FMT_NONE {
+            sw_pix_fmt
+        } else {
+            raw.format().into()
+        };
+        let desc = ffi::av_pix_fmt_desc_get(query_fmt);
+        if !desc.is_null() {
+            bit_depth = (*desc).comp[0].depth;
+        }
+    }
+    let bitrate = if dec_bit_rate > 0 {
+        dec_bit_rate
+    } else {
+        extras.container_bit_rate.max(0)
+    };
+    let color_range = format!("{:?}", (*raw.as_ptr()).color_range);
+    let color_space = format!("{:?}", (*raw.as_ptr()).colorspace);
 
     let hw_frames_ctx = (*raw.as_ptr()).hw_frames_ctx;
     let mut info_out = TraceHwPoolInfo::default();
@@ -1233,8 +1367,21 @@ unsafe fn emit_stream_trace_metadata(
             }
         }
         nativis_core::frame_trace::record_comment(format!(
-            "stream_meta decode_mode={} src={}x{} target={}x{} pix_fmt={} hw_pool_initial_size={} hw_pool_w={} hw_pool_h={} hw_pool_sw_format={:?} ffmpeg_avutil={}",
+            "stream_meta decode_mode={} device_model={} codec_name={} profile={} level={} bit_depth={} fps={:.3} bitrate={} color_range={} color_space={} has_b_frames={} refs={} sps_max_dec_frame_buffering=unavailable_in_public_api decoder_initial_pool_size={} extra_hw_frames={} src={}x{} target={}x{} pix_fmt={} hw_pool_initial_size={} hw_pool_w={} hw_pool_h={} hw_pool_sw_format={:?} ffmpeg_avutil={}",
             decode_mode,
+            extras.device_model,
+            codec_name,
+            profile_str,
+            level,
+            bit_depth,
+            extras.fps,
+            bitrate,
+            color_range,
+            color_space,
+            has_b_frames,
+            refs,
+            init_pool,
+            extra_hw_frames,
             raw.width(),
             raw.height(),
             target_w,
@@ -1248,8 +1395,20 @@ unsafe fn emit_stream_trace_metadata(
         ));
     } else {
         nativis_core::frame_trace::record_comment(format!(
-            "stream_meta decode_mode={} src={}x{} target={}x{} pix_fmt={} hw_pool_initial_size= hw_pool_w= hw_pool_h= hw_pool_sw_format= ffmpeg_avutil={}",
+            "stream_meta decode_mode={} device_model={} codec_name={} profile={} level={} bit_depth={} fps={:.3} bitrate={} color_range={} color_space={} has_b_frames={} refs={} sps_max_dec_frame_buffering=unavailable_in_public_api decoder_initial_pool_size= extra_hw_frames={} src={}x{} target={}x{} pix_fmt={} hw_pool_initial_size= hw_pool_w= hw_pool_h= hw_pool_sw_format= ffmpeg_avutil={}",
             decode_mode,
+            extras.device_model,
+            codec_name,
+            profile_str,
+            level,
+            bit_depth,
+            extras.fps,
+            bitrate,
+            color_range,
+            color_space,
+            has_b_frames,
+            refs,
+            extra_hw_frames,
             raw.width(),
             raw.height(),
             target_w,
@@ -1424,6 +1583,7 @@ fn decoder_thread(
     tx: crossbeam_channel::Sender<DecodedFrame>,
     stop: Arc<AtomicBool>,
     resources: ResourceManager,
+    counters: Arc<StreamTraceCounters>,
 ) {
     if let Err(e) = ffmpeg::init() {
         error!("[NATIVIS DECODE] ffmpeg::init() failed: {}", e);
@@ -1472,6 +1632,23 @@ fn decoder_thread(
 
         let stream = ictx.stream(video_index).unwrap();
         let tb = stream.time_base();
+        let avg_r = stream.avg_frame_rate();
+        let raw_r = stream.rate();
+        let stream_fps = if avg_r.denominator() > 0 && avg_r.numerator() > 0 {
+            f64::from(avg_r.numerator()) / f64::from(avg_r.denominator())
+        } else if raw_r.denominator() > 0 && raw_r.numerator() > 0 {
+            f64::from(raw_r.numerator()) / f64::from(raw_r.denominator())
+        } else {
+            0.0
+        };
+        let container_bit_rate = unsafe {
+            let par = stream.parameters().as_ptr();
+            if !par.is_null() && (*par).bit_rate > 0 {
+                (*par).bit_rate
+            } else {
+                (*ictx.as_ptr()).bit_rate
+            }
+        };
 
         let mut context =
             match ffmpeg::codec::context::Context::from_parameters(stream.parameters()) {
@@ -1496,6 +1673,7 @@ fn decoder_thread(
             &mut context,
             hardware_preference,
             resources.gpu_device(),
+            &counters,
         ) {
             Ok(hardware) => hardware,
             Err(error) if preference == DecodePreference::Hardware => {
@@ -1668,7 +1846,10 @@ fn decoder_thread(
                 }
 
                 let t0 = Instant::now();
-                if decoder.send_packet(&packet).is_err() {
+                if let Err(e) = decoder.send_packet(&packet) {
+                    if !matches!(e, ffmpeg::Error::Other { errno } if errno == ffi::EAGAIN) {
+                        counters.decoder_errors.fetch_add(1, Ordering::Relaxed);
+                    }
                     continue;
                 }
 
@@ -1691,12 +1872,26 @@ fn decoder_thread(
                                 &monitor_bounds,
                                 scale::TargetSizeMode::Cover,
                             );
+                            let device_model = match hardware.as_ref() {
+                                Some(hw) if hw.is_shared_device => {
+                                    format!("{}_shared", hw.device_name)
+                                }
+                                Some(hw) => format!("{}_independent", hw.device_name),
+                                None => "software".to_string(),
+                            };
+                            let extras = StreamMetaExtras {
+                                device_model,
+                                fps: stream_fps,
+                                container_bit_rate,
+                            };
                             trace_hw_pool = unsafe {
                                 emit_stream_trace_metadata(
+                                    decoder.as_ptr(),
                                     &raw,
                                     decoder_mode,
                                     target_preview.width,
                                     target_preview.height,
+                                    &extras,
                                 )
                             };
                             trace_meta_emitted = true;
@@ -1734,7 +1929,9 @@ fn decoder_thread(
                                     unsafe impl Send for AvFrameKeeper {}
                                     unsafe impl Sync for AvFrameKeeper {}
 
-                                    active_zero_copy_frames.fetch_add(1, Ordering::Relaxed);
+                                    let live_now =
+                                        active_zero_copy_frames.fetch_add(1, Ordering::Relaxed) + 1;
+                                    counters.update_max_slices_in_flight(live_now as u64);
                                     let keeper = Arc::new(AvFrameKeeper {
                                         frame: cloned_frame,
                                         live_counter: Arc::clone(&active_zero_copy_frames),
@@ -1819,6 +2016,7 @@ fn decoder_thread(
                                         "[NATIVIS DECODE] mode={} target={}x{} downscale=off(zero_copy) decode_fps={:.1} zero_copy_frames={} readback_frames={} avg_decode_us={}µs avg_transfer_us={}µs avg_scale_us={}µs avg_copy_us={}µs pool_hits={} pool_misses={}",
                                         active_mode, raw.width(), raw.height(), fps, window_zero_copy_frames, window_readback_frames, avg_dec, avg_xfer, avg_scl, avg_copy, planar_pool.hits, planar_pool.misses
                                     );
+                                        counters.emit_trace_comment();
                                         decode_count = 0;
                                         total_decode_us = 0;
                                         total_transfer_us = 0;
@@ -2136,6 +2334,7 @@ fn decoder_thread(
                                         0,
                                     ) < 0
                                     {
+                                        counters.decoder_errors.fetch_add(1, Ordering::Relaxed);
                                         if preference == DecodePreference::Auto {
                                             warn!("[NATIVIS DECODE] hardware frame transfer failed; restarting with software decode");
                                             allow_hardware = false;
@@ -2155,6 +2354,9 @@ fn decoder_thread(
                     } else {
                         &raw
                     };
+                    if did_hw_transfer {
+                        counters.update_max_slices_in_flight(1);
+                    }
                     let t_transfer_done = Instant::now();
                     let t_transfer_done_ticks = if trace_on {
                         if did_hw_transfer {
@@ -2515,6 +2717,7 @@ fn decoder_thread(
                         (avg_scl as f64 / (avg_dec + avg_xfer + avg_scl + avg_copy).max(1) as f64) * 100.0,
                         planar_pool.hits, planar_pool.misses,
                     );
+                        counters.emit_trace_comment();
                         decode_count = 0;
                         total_decode_us = 0;
                         total_transfer_us = 0;
@@ -2558,6 +2761,7 @@ fn decoder_thread(
         }
     }
 
+    counters.emit_trace_comment();
     info!("[NATIVIS DECODE] decoder thread exited cleanly");
 }
 

@@ -675,9 +675,21 @@ fn run_screensaver_monitor(sender: nativis_core::platform::PlatformEventSender) 
                 let trimmed = line.trim();
                 if trimmed.contains("boolean true") {
                     info!("Linux ScreenSaver active: pausing desktop wallpaper (0.00% CPU)");
+                    if nativis_core::frame_trace::is_enabled() {
+                        nativis_core::frame_trace::record_comment(format!(
+                            "throttler event=pause reason=Screensaver t={}",
+                            nativis_core::frame_trace::now_ticks()
+                        ));
+                    }
                     let _ = sender.send(nativis_core::platform::PlatformEvent::Pause);
                 } else if trimmed.contains("boolean false") {
                     info!("Linux ScreenSaver inactive: resuming desktop wallpaper");
+                    if nativis_core::frame_trace::is_enabled() {
+                        nativis_core::frame_trace::record_comment(format!(
+                            "throttler event=resume reason=None t={}",
+                            nativis_core::frame_trace::now_ticks()
+                        ));
+                    }
                     let _ = sender.send(nativis_core::platform::PlatformEvent::Resume);
                 }
             }

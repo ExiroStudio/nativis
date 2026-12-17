@@ -515,6 +515,16 @@ fn run_writer_loop<W: Write>(mut writer: W, rx: Receiver<TraceEvent>, dropped: A
     let _ = writer.flush();
 }
 
+/// Computes nearest-rank percentile (`pct` in `0.0..=1.0`) from an already-sorted slice.
+pub fn percentile_u64(sorted: &[u64], pct: f64) -> u64 {
+    if sorted.is_empty() {
+        return 0;
+    }
+    let clamped = pct.clamp(0.0, 1.0);
+    let idx = ((sorted.len() - 1) as f64 * clamped).round() as usize;
+    sorted[idx.min(sorted.len() - 1)]
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -544,6 +554,19 @@ mod tests {
     #[test]
     fn writer_joins_decode_sink_release_into_schema1_csv() {
         let (ring, rx, dropped) = TraceRing::new(16);
+        ring.try_send(TraceEvent::Comment(
+            "dxgi_adapter name=Intel_UHD vendor_id=0x8086 device_id=0xA7A0 luid=0x0000000000012345"
+                .into(),
+        ));
+        ring.try_send(TraceEvent::Comment(
+            "present_stats t=1500 monitor=0 calls=30 new=30 repeat=0 block_us_p50=120 block_us_p99=900 sync_interval=1".into(),
+        ));
+        ring.try_send(TraceEvent::Comment(
+            "throttler event=pause reason=DesktopOccluded t=2000".into(),
+        ));
+        ring.try_send(TraceEvent::Comment(
+            "first_present_after_resume t=3000".into(),
+        ));
         ring.try_send(TraceEvent::Decode(DecodeTraceData {
             frame_idx: 0,
             pts_us: 16_667,
@@ -584,7 +607,20 @@ mod tests {
         let mut buf: Vec<u8> = Vec::new();
         run_writer_loop(&mut buf, rx, dropped);
         let out = String::from_utf8(buf).unwrap();
-        let cols: Vec<&str> = out.trim().split(',').collect();
+        let lines: Vec<&str> = out.lines().collect();
+        assert!(
+            lines[0].starts_with("# dxgi_adapter ") && lines[0].contains("luid=0x0000000000012345")
+        );
+        assert_eq!(
+            lines[1],
+            "# present_stats t=1500 monitor=0 calls=30 new=30 repeat=0 block_us_p50=120 block_us_p99=900 sync_interval=1"
+        );
+        assert_eq!(
+            lines[2],
+            "# throttler event=pause reason=DesktopOccluded t=2000"
+        );
+        assert_eq!(lines[3], "# first_present_after_resume t=3000");
+        let cols: Vec<&str> = lines[4].trim().split(',').collect();
         assert_eq!(cols.len(), CSV_HEADER.split(',').count());
         assert_eq!(cols[0], "0");
         assert_eq!(cols[1], "16667");
@@ -597,6 +633,17 @@ mod tests {
         assert_eq!(cols[20], "10368000"); // accounted_live_bytes = 3110400 + 3110400 + 4147200
         assert_eq!(cols[22], "120000000"); // os_private_bytes
         assert_eq!(cols[25], "300000000"); // gpu_nonlocal_bytes
+    }
+
+    #[test]
+    fn percentile_u64_computes_expected_ranks() {
+        assert_eq!(percentile_u64(&[], 0.50), 0);
+        assert_eq!(percentile_u64(&[42], 0.99), 42);
+        assert_eq!(percentile_u64(&[10, 20, 30, 40, 50], 0.50), 30);
+        let vals: Vec<u64> = (1..=100).collect();
+        // (100 - 1) * 0.50 = 49.5 -> round() = 50 -> vals[50] == 51
+        assert_eq!(percentile_u64(&vals, 0.50), 51);
+        assert_eq!(percentile_u64(&vals, 0.99), 99);
     }
 
     #[test]
