@@ -1652,7 +1652,8 @@ function Invoke-Preflight {
         if ($leftover -gt 0) {
             & $addCheck "NativisExe:CleanStart" "FAIL" ($leftover.ToString() + " leftover nativis processes could not be stopped")
         } else {
-            $testMedia = if (-not [string]::IsNullOrWhiteSpace($ImagePath) -and (Test-Path -LiteralPath $ImagePath)) { (Resolve-Path -LiteralPath $ImagePath).Path } elseif ($ClipEntries.Count -gt 0) { $ClipEntries[0].path } else { "" }
+            $safePfClips = @($ClipEntries | Where-Object { $null -ne $_ })
+            $testMedia = if (-not [string]::IsNullOrWhiteSpace($ImagePath) -and (Test-Path -LiteralPath $ImagePath)) { (Resolve-Path -LiteralPath $ImagePath).Path } elseif ($safePfClips.Count -gt 0) { $safePfClips[0].path } else { "" }
             if ([string]::IsNullOrWhiteSpace($testMedia)) {
                 & $addCheck "NativisExe:LaunchTest" "WARN" "No CuteBunny.jpg or test clip found for 5s smoke launch"
             } else {
