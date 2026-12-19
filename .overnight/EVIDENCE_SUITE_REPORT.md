@@ -190,3 +190,36 @@ Every Windows Win32/PDH/WMI/D3D11 call cannot run on Linux and is marked **UNVER
 | `BatteryStatus` WMI (`-Battery` only) | `Invoke-Preflight` | `[WARN] BatteryWMI : BatteryStatus WMI unavailable` | Running on AC desktop or firmware does not expose `root\wmi BatteryStatus` |
 | `PresentMon` / `wpr.exe` ETW (opt-in only) | `Invoke-Preflight` | `[WARN] PresentMon : <path>` or `[WARN] WprEtl : admin=False ...` | Binary path invalid or shell is not elevated (`Run as Administrator` only if `-Etl` requested) |
 | Windows D3D11 `# throttler`, `# first_present_after_resume`, `# dxgi_adapter luid=`, `# present_stats`, `NATIVIS_EXPERIMENT_HW_POOL_SIZE` | `nativis-platform/windows`, `video_backend` | Verified on real Windows run (`S3`, `S8`, `S2a`) | Send `run-meta.json` + `app-stdout.log` + `trace-frames.csv` header/comments |
+
+---
+
+## 6. Real Windows 11 Full-Profile Hardware Results & Root-Cause Conclusions (`PROVEN`)
+
+The maintainer ran `win-suite.ps1 -Profile full` on the dual-GPU Windows 11 host (`i7-13620H` 16 logical CPUs, 16 GB RAM, Win11 `< 22621.2361`, Intel UHD `0x103f6` + NVIDIA RTX 4050 Laptop `0x107c5`, High Performance plan, HAGS `HwSchMode=2`). Uploaded bundle (`media_1797661570112_365cb848.zip`, **110 runs**) was extracted to scratch and re-analyzed offline via `win-suite-analyze.ps1` (`102 valid / 8 excluded`).
+
+### 6.1 Suite / Analyzer Bugs Caught & Fixed
+1. **`win-suite-analyze.ps1` process-tree & CPU averaging:** `sampler.csv` logs two `nativis*` PIDs per timestamp (`nativis` bootstrapper/parent + `nativis_child` worker). Aggregating per-tick across the tree and using mean for discrete 15.625 ms `GetProcessTimes` `cpu_pct` eliminated half-value PWS/Commit splits and `0.00%` median CPU artifacts.
+2. **`win-suite-analyze.ps1` GPU PID filtering & UMA cross-check:** `gpu-engine.csv` and `gpu-proc-mem.csv` now filter strictly to `$natPidSet` (excluding `dwm.exe` / `explorer.exe`), and Section 14 compares total DXGI `(Local + NonLocal)` vs target-LUID PDH `(Dedicated + Shared)` so Intel UMA adapters (DXGI `Local` vs WDDM PDH `Shared`) pass accurately (**98/99 valid video runs PASS**, only 1 AV1 outlier `WARN`).
+3. **`win-suite.ps1` `DWM_TIMING_INFO` + `DEVMODEW` + `Get-MonitorDetails`:** Added `Pack = 1` on `DWM_TIMING_INFO` (292 bytes) and the 8 trailing `uint` fields on `DEVMODEW` (220 bytes), plus `@()` / Screen fallback in `Get-MonitorDetails` (fixing `monitors: null`, `dwm_timing.ok: false`, and the StrictMode `$mons.Count` crash in `run-078/079`).
+4. **`win-suite.ps1` S1 silence & S3 occlusion:** Exempted `S1` (`static_image`) from `MaxSilenceSec` hang detection, pumped `Application::DoEvents()` continuously while the S3 occlusion `Form` is visible (setting `Bounds` after `Show()`), and restricted `expected_pause_event_missing` to `virtual_screen` and `display_off` (`primary_only` and `minimize_all` are unpaused multi-monitor / desktop-visible controls per `throttler.rs:238-246`).
+5. **PS 5.1 Gate After Fixes (`PROVEN`):** `Parser::ParseFile` PASS (4 `.ps1` files), `Invoke-ScriptAnalyzer` (`PSUseCompatibleSyntax` 5.1 + `PSUseCompatibleCommands`) = **0 findings**, `win-suite.ps1 -SelfTest` = `SelfTest PASS`, `win-suite-analyze.ps1 -SelfTest` = `SelfTest PASS` (`24` runs, `slope=60 MiB/hr`), pure ASCII = OK.
+
+### 6.2 Key Hardware Measurements (`win_result_reanalyzed`)
+
+- **S0 Idle Baseline:** Sys Avail `10,312.0 MiB`, DWM CPU `0.01%`.
+- **S1 Static Image (`CuteBunny.jpg`, recovered from `results.csv`):**
+  - `minimum_power`: CPU `0.00%–0.01%` (`~1.0M cycles/s`), PWS `53.2–53.3 MiB`, Commit `143.5–143.6 MiB`, GPU `0.0%` (`0 Ded / 47.8 Shr MiB`), SysRAM Delta `6–7 MiB`.
+  - `high_performance`: CPU `0.00%–0.02%` (`~2.6M–2.9M cycles/s`), PWS `59.0–59.2 MiB`, Commit `237.7–239.7 MiB`, GPU `0.0%` (`29.0 Ded / 44.7 Shr MiB`), SysRAM Delta `0–3 MiB`.
+- **S2a Main Matrix (`h264_4k30`, N=3, medians):**
+  - `zc1 + ds-off + high_performance` (`candidate_best` on RTX 4050): CPU **`0.07%`** (`394M cycles/s`), PWS **`96.8 MiB`**, Commit `594.6 MiB`, GPU `12.6% VideoDecode` (`332 Ded / 71 Shr MiB`), SysRAM Delta `-27.0 MiB`, **`30.1 fps`**, present `p99 = 35.3–36.8 ms`.
+  - `zc0 + ds-gpu + high_performance` (`fallback_rung_2`): CPU **`0.13%`** (`924M cycles/s`), PWS `150.4 MiB`, Commit `618–620 MiB`, GPU `12.5% VideoDecode` (`309 Ded / 107 Shr`), SysRAM Delta `31.0 MiB`, **`30.1 fps`**, `p99 = 35.0–35.1 ms`.
+  - `zc0 + ds-gpu + minimum_power`: CPU `0.23%` (`680M cycles/s`, -35% vs `ds-off`), PWS `151.9 MiB`, Commit `559.9 MiB`, SysRAM Delta `42.0 MiB`, GPU `16.2% VideoDecode` (`273 Ded / 97 Shr`), **`30.0 fps`**, `p99 = 48.1–48.3 ms`.
+  - `zc0 + ds-off + minimum_power`: CPU `0.37%` (`1,049M cycles/s`), PWS `229.6 MiB`, Commit `629.8 MiB`, SysRAM Delta `114.0 MiB`, `p99 = 48.0–48.2 ms`.
+  - `zc1 + ds-off + minimum_power`: CPU `0.11%` (`111M cycles/s`), PWS **`431.5 MiB`**, Commit `532.3–532.4 MiB`, GPU **`50.1% VideoDecode` (`0 Ded / 398 Shr MiB`)**, SysRAM Delta **`323.0 MiB`**, `p99 = 48.1–50.3 ms`.
+
+### 6.3 Actionable Root-Cause Insights
+1. **Hybrid-GPU Leakage in `readback` Mode (`PROVEN`):** Even under `-gpu_pref minimum_power` (Intel UHD `0x103f6` renderer), `d3d11va+cpu_readback` (`run-027`) opens FFmpeg's default `av_hwdevice_ctx_create` on Adapter 0 (**RTX 4050 `0x107c5`**), consuming **`272.55 MiB Dedicated` + `52.49 MiB Shared`** and **`15.75% VideoDecode`** on the dGPU, while Intel UHD takes `44.98 MiB Shared` + `5.01% 3D`.
+2. **60 FPS Bottleneck / `31.6 fps` Ceiling (`PROVEN`):** Every 60 fps clip (`h264_1080p60`, `hevc_1080p60_10bit`, both `zc0` and `zc1`) capped at **`31.6–31.7 fps`** (`497–719` frames skipped, `1696–1730` present intervals `>1.5x`, `repeat_ratio = 0.000`), identifying an effective `~31.6 ms` pacing ceiling in the Windows present/conductor path.
+3. **`S8` Pool Sweep (`20 -> 5` Slices, `PROVEN`):** Lowering `NATIVIS_EXPERIMENT_HW_POOL_SIZE` from `20 -> 12 -> 8 -> 6 -> 5` cut `pool_mib` linearly from `237.3 -> 142.4 -> 94.9 -> 71.2 -> 59.3 MiB` and Commit from `561.3 -> 382.4 MiB` (**-178.9 MiB**) with **`0` decoder errors**, `5` slices used (`max_in_flight = 1`), and **`30.0–30.1 fps`** throughout.
+4. **Long-Run Stability (`S6`, `1200 s`, `PROVEN`):** Linear-fit slopes were `+2.42 MiB/hr` Commit and `+2.86 MiB/hr` PWS for `long_best` (`+4.52` / `+5.79 MiB/hr` for `long_default`), with negative handle/thread slopes (`-18.4 / -12.8 per hr`).
+

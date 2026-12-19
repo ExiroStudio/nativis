@@ -286,7 +286,7 @@ public static class NativisWinProbe2 {
         public uint uiDenominator;
     }
 
-    [StructLayout(LayoutKind.Sequential)]
+    [StructLayout(LayoutKind.Sequential, Pack = 1)]
     public struct DWM_TIMING_INFO {
         public uint cbSize;
         public UNSIGNED_RATIO rateRefresh;
@@ -356,6 +356,14 @@ public static class NativisWinProbe2 {
         public uint dmPelsHeight;
         public uint dmDisplayFlags;
         public uint dmDisplayFrequency;
+        public uint dmICMMethod;
+        public uint dmICMIntent;
+        public uint dmMediaType;
+        public uint dmDitherType;
+        public uint dmReserved1;
+        public uint dmReserved2;
+        public uint dmPanningWidth;
+        public uint dmPanningHeight;
     }
 
     [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Unicode)]
@@ -973,7 +981,26 @@ function Get-MonitorDetails {
             })
         }
     }
-    return $list.ToArray()
+    if ($list.Count -eq 0) {
+        try {
+            Add-Type -AssemblyName System.Windows.Forms -ErrorAction SilentlyContinue
+            foreach ($scr in [System.Windows.Forms.Screen]::AllScreens) {
+                $list.Add(@{
+                    index = $list.Count
+                    device = [string]$scr.DeviceName
+                    description = "ScreenFallback"
+                    width = [int]$scr.Bounds.Width
+                    height = [int]$scr.Bounds.Height
+                    refresh_hz = 0
+                    x = [int]$scr.Bounds.X
+                    y = [int]$scr.Bounds.Y
+                    primary = [bool]$scr.Primary
+                    hdr = $false
+                })
+            }
+        } catch {}
+    }
+    return ,($list.ToArray())
 }
 
 function Get-DwmTimingSnapshot {
@@ -2098,7 +2125,7 @@ function Invoke-SuiteRun {
                 if ($Item.pause_mode -in @("primary_only", "virtual_screen")) {
                     Add-Type -AssemblyName System.Windows.Forms
                     Add-Type -AssemblyName System.Drawing
-                    $mons = Get-MonitorDetails
+                    $mons = @(Get-MonitorDetails)
                     $form = New-Object System.Windows.Forms.Form
                     $form.FormBorderStyle = [System.Windows.Forms.FormBorderStyle]::None
                     $form.TopMost = $true
@@ -2106,14 +2133,14 @@ function Invoke-SuiteRun {
                     $form.StartPosition = [System.Windows.Forms.FormStartPosition]::Manual
                     if ($Item.pause_mode -eq "primary_only" -and $mons.Count -gt 0) {
                         $m0 = $mons[0]
-                        $form.Location = New-Object System.Drawing.Point($m0.x, $m0.y)
-                        $form.Size = New-Object System.Drawing.Size($m0.width, $m0.height)
+                        $occRect = New-Object System.Drawing.Rectangle([int]$m0.x, [int]$m0.y, [int]$m0.width, [int]$m0.height)
                     } else {
                         $vs = [System.Windows.Forms.SystemInformation]::VirtualScreen
-                        $form.Location = New-Object System.Drawing.Point($vs.Left, $vs.Top)
-                        $form.Size = New-Object System.Drawing.Size($vs.Width, $vs.Height)
+                        $occRect = New-Object System.Drawing.Rectangle([int]$vs.Left, [int]$vs.Top, [int]$vs.Width, [int]$vs.Height)
                     }
+                    $form.Bounds = $occRect
                     $form.Show()
+                    $form.Bounds = $occRect
                     $form.Activate()
                     [void][NativisWinProbe2]::SetForegroundWindow($form.Handle)
                     [System.Windows.Forms.Application]::DoEvents()
@@ -2124,6 +2151,9 @@ function Invoke-SuiteRun {
                     # SC_MONITORPOWER = 0xF170, WM_SYSCOMMAND = 0x0112, powerOff = 2
                     [void][NativisWinProbe2]::SendMessageW([IntPtr]0xFFFF, [uint32]0x0112, [IntPtr]0xF170, [IntPtr]2)
                 }
+            }
+            if ($null -ne $occForm) {
+                [System.Windows.Forms.Application]::DoEvents()
             }
             if ($Item.kind -eq "pause" -and $s3Triggered -and (-not $s3Restored) -and $elapsedSec -ge 45.0) {
                 $s3Restored = $true
@@ -2322,7 +2352,7 @@ function Invoke-SuiteRun {
                 if (Test-Path -LiteralPath $tracePath) {
                     $tLen = (Get-Item -LiteralPath $tracePath).Length
                     if ($tLen -gt $lastTraceSize) { $lastTraceSize = $tLen; $lastTraceGrowMs = $nowMs }
-                    elseif ((($nowMs - $lastTraceGrowMs) / 1000.0) -ge $MaxSilenceSec -and $elapsedSec -ge 8.0 -and $Item.kind -ne "pause") {
+                    elseif ((($nowMs - $lastTraceGrowMs) / 1000.0) -ge $MaxSilenceSec -and $elapsedSec -ge 8.0 -and $Item.kind -ne "pause" -and $Item.scenario -ne "S1" -and $Item.clip_id -ne "static_image") {
                         $hangDetected = $true
                     }
                     if ((-not $openRegDumped) -and $tLen -gt 200) {
@@ -2428,7 +2458,7 @@ function Invoke-SuiteRun {
             $invalidReason = "process_exited_early"
         } elseif ($Item.scenario -ne "S1" -and (-not ($combinedLog -match "mode=.*target=.*downscale="))) {
             $invalidReason = "missing_decode_mode_log"
-        } elseif ($Item.kind -eq "pause" -and (-not ($combinedLog -match "Throttler: Desktop rendering PAUSED"))) {
+        } elseif ($Item.kind -eq "pause" -and $Item.pause_mode -in @("virtual_screen", "display_off") -and (-not ($combinedLog -match "Throttler: Desktop rendering PAUSED"))) {
             $invalidReason = "expected_pause_event_missing"
         }
     }

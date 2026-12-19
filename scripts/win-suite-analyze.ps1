@@ -46,6 +46,14 @@ function Get-Percentile {
     return [double]$sorted[$lo] + ([double]$sorted[$hi] - [double]$sorted[$lo]) * $frac
 }
 
+function Get-Mean {
+    param([double[]]$Values)
+    if ($null -eq $Values -or $Values.Count -eq 0) { return $null }
+    $sum = 0.0
+    foreach ($x in $Values) { $sum += [double]$x }
+    return ($sum / [double]$Values.Count)
+}
+
 function Format-MedianMinMax {
     param([double[]]$Values, [string]$Fmt = "N1")
     if ($null -eq $Values -or $Values.Count -eq 0) { return "N/A" }
@@ -314,28 +322,51 @@ function Invoke-AnalyzeSingleRun {
     $samplerCpuList = New-Object System.Collections.Generic.List[double]
     $runNoisy = $false
 
+    $natPidSet = @{}
+    $natTickMap = @{}
     foreach ($sr in $samplerRows) {
+        $role = [string]$sr.proc_role
+        if ($role -like "nativis*") {
+            $pidStr = ([string]$sr.pid).Trim()
+            if (-not [string]::IsNullOrWhiteSpace($pidStr)) { $natPidSet[$pidStr] = $true }
+        }
         $tv = 0.0
         if (-not (Try-ParseDouble ([string]$sr.utc_ms) ([ref]$tv))) { continue }
         if ($tv -lt $steadyCutoff) { continue }
         if (([string]$sr.noisy) -eq "1") { $runNoisy = $true }
         $sv = 0.0
         if (Try-ParseDouble ([string]$sr.sampler_cpu_pct) ([ref]$sv)) { $samplerCpuList.Add($sv) }
-        $role = [string]$sr.proc_role
         $v = 0.0
         if ($role -like "nativis*") {
-            $natTsSec.Add(($tv - $steadyCutoff) / 1000.0)
-            if (Try-ParseDouble ([string]$sr.cpu_pct) ([ref]$v)) { $natCpu.Add($v) }
-            if (Try-ParseDouble ([string]$sr.cycles_per_sec) ([ref]$v)) { $natCyc.Add($v) }
-            if (Try-ParseDouble ([string]$sr.private_bytes) ([ref]$v)) { $natPriv.Add($v / 1048576.0) }
-            if (Try-ParseDouble ([string]$sr.working_set_bytes) ([ref]$v)) { $natWs.Add($v / 1048576.0) }
-            if (Try-ParseDouble ([string]$sr.private_ws_ex2_bytes) ([ref]$v)) { $natEx2.Add($v / 1048576.0) }
-            if (Try-ParseDouble ([string]$sr.private_ws_qws_bytes) ([ref]$v)) { $natQws.Add($v / 1048576.0) }
-            if ($null -ne $sr.PSObject.Properties["private_ws_pv2_bytes"] -and (Try-ParseDouble ([string]$sr.private_ws_pv2_bytes) ([ref]$v))) { $natPv2.Add($v / 1048576.0) }
-            if (Try-ParseDouble ([string]$sr.handles) ([ref]$v)) { $natHnd.Add($v) }
-            if (Try-ParseDouble ([string]$sr.threads) ([ref]$v)) { $natThr.Add($v) }
-            if (Try-ParseDouble ([string]$sr.gdi_objs) ([ref]$v)) { $natGdi.Add($v) }
-            if (Try-ParseDouble ([string]$sr.user_objs) ([ref]$v)) { $natUsr.Add($v) }
+            $tk = [int64]$tv
+            if (-not $natTickMap.ContainsKey($tk)) {
+                $natTickMap[$tk] = @{
+                    ts = (($tv - $steadyCutoff) / 1000.0)
+                    cpu = 0.0; has_cpu = $false
+                    cyc = 0.0; has_cyc = $false
+                    priv = 0.0; has_priv = $false
+                    ws = 0.0; has_ws = $false
+                    ex2 = 0.0; has_ex2 = $false
+                    qws = 0.0; has_qws = $false
+                    pv2 = 0.0; has_pv2 = $false
+                    hnd = 0.0; has_hnd = $false
+                    thr = 0.0; has_thr = $false
+                    gdi = 0.0; has_gdi = $false
+                    usr = 0.0; has_usr = $false
+                }
+            }
+            $acc = $natTickMap[$tk]
+            if (Try-ParseDouble ([string]$sr.cpu_pct) ([ref]$v)) { $acc.cpu += $v; $acc.has_cpu = $true }
+            if (Try-ParseDouble ([string]$sr.cycles_per_sec) ([ref]$v)) { $acc.cyc += $v; $acc.has_cyc = $true }
+            if (Try-ParseDouble ([string]$sr.private_bytes) ([ref]$v)) { $acc.priv += ($v / 1048576.0); $acc.has_priv = $true }
+            if (Try-ParseDouble ([string]$sr.working_set_bytes) ([ref]$v)) { $acc.ws += ($v / 1048576.0); $acc.has_ws = $true }
+            if (Try-ParseDouble ([string]$sr.private_ws_ex2_bytes) ([ref]$v)) { $acc.ex2 += ($v / 1048576.0); $acc.has_ex2 = $true }
+            if (Try-ParseDouble ([string]$sr.private_ws_qws_bytes) ([ref]$v)) { $acc.qws += ($v / 1048576.0); $acc.has_qws = $true }
+            if ($null -ne $sr.PSObject.Properties["private_ws_pv2_bytes"] -and (Try-ParseDouble ([string]$sr.private_ws_pv2_bytes) ([ref]$v))) { $acc.pv2 += ($v / 1048576.0); $acc.has_pv2 = $true }
+            if (Try-ParseDouble ([string]$sr.handles) ([ref]$v)) { $acc.hnd += $v; $acc.has_hnd = $true }
+            if (Try-ParseDouble ([string]$sr.threads) ([ref]$v)) { $acc.thr += $v; $acc.has_thr = $true }
+            if (Try-ParseDouble ([string]$sr.gdi_objs) ([ref]$v)) { $acc.gdi += $v; $acc.has_gdi = $true }
+            if (Try-ParseDouble ([string]$sr.user_objs) ([ref]$v)) { $acc.usr += $v; $acc.has_usr = $true }
         } elseif ($role -eq "dwm") {
             if (Try-ParseDouble ([string]$sr.cpu_pct) ([ref]$v)) { $dwmCpu.Add($v) }
             if (Try-ParseDouble ([string]$sr.private_ws_qws_bytes) ([ref]$v)) { $dwmPrivWs.Add($v / 1048576.0) }
@@ -345,6 +376,22 @@ function Invoke-AnalyzeSingleRun {
             if (Try-ParseDouble ([string]$sr.private_ws_qws_bytes) ([ref]$v)) { $expPrivWs.Add($v / 1048576.0) }
             elseif (Try-ParseDouble ([string]$sr.private_bytes) ([ref]$v)) { $expPrivWs.Add($v / 1048576.0) }
         }
+    }
+
+    foreach ($tk in ($natTickMap.Keys | Sort-Object)) {
+        $acc = $natTickMap[$tk]
+        $natTsSec.Add([double]$acc.ts)
+        if ($acc.has_cpu) { $natCpu.Add([double]$acc.cpu) }
+        if ($acc.has_cyc) { $natCyc.Add([double]$acc.cyc) }
+        if ($acc.has_priv) { $natPriv.Add([double]$acc.priv) }
+        if ($acc.has_ws) { $natWs.Add([double]$acc.ws) }
+        if ($acc.has_ex2) { $natEx2.Add([double]$acc.ex2) }
+        if ($acc.has_qws) { $natQws.Add([double]$acc.qws) }
+        if ($acc.has_pv2) { $natPv2.Add([double]$acc.pv2) }
+        if ($acc.has_hnd) { $natHnd.Add([double]$acc.hnd) }
+        if ($acc.has_thr) { $natThr.Add([double]$acc.thr) }
+        if ($acc.has_gdi) { $natGdi.Add([double]$acc.gdi) }
+        if ($acc.has_usr) { $natUsr.Add([double]$acc.usr) }
     }
 
     # Authoritative PWS (prefer QWS -> PV2 -> EX2)
@@ -361,16 +408,19 @@ function Invoke-AnalyzeSingleRun {
         $pwsCrossStatus = if ($pwsMethodDiffPct -gt 2.0) { "WARN" } else { "PASS" }
     }
 
-    # Explicit per-(luid, engtype) GPU aggregation in steady window
+    # Explicit per-(luid, engtype) GPU aggregation strictly for nativis PIDs in steady window
     $gpuEngRows = Safe-ImportCsv (Join-Path $dir "gpu-engine.csv")
     $engTickSum = @{}
     foreach ($er in $gpuEngRows) {
+        $rPid = ([string]$er.pid).Trim()
+        if ($natPidSet.Count -gt 0 -and (-not $natPidSet.ContainsKey($rPid))) { continue }
         $tv = 0.0; $uv = 0.0
         if (-not (Try-ParseDouble ([string]$er.utc_ms) ([ref]$tv))) { continue }
         if ($tv -lt $steadyCutoff) { continue }
         if (-not (Try-ParseDouble ([string]$er.util_pct) ([ref]$uv))) { continue }
         $lu = Normalize-Luid ([string]$er.luid)
-        $et = [string]$er.engtype
+        $et = ([string]$er.engtype).Trim()
+        if ([string]::IsNullOrWhiteSpace($et)) { $et = "Other" }
         $tickKey = ([string][int64]$tv) + "|" + $lu + "|" + $et
         if ($engTickSum.ContainsKey($tickKey)) { $engTickSum[$tickKey] += $uv } else { $engTickSum[$tickKey] = $uv }
     }
@@ -385,45 +435,76 @@ function Invoke-AnalyzeSingleRun {
     $taskMgrGpuEngine = "none"
     $engMedians = @{}
     foreach ($ek in $engTotalsByType.Keys) {
-        $med = Get-Percentile $engTotalsByType[$ek] 50.0
+        $med = Get-Mean $engTotalsByType[$ek]
+        if ($null -eq $med) { $med = 0.0 }
         $p2 = $ek -split "\|"
         $etName = $p2[1]
         if ($engMedians.ContainsKey($etName)) { $engMedians[$etName] += $med } else { $engMedians[$etName] = $med }
         if ($med -gt $taskMgrGpuPct) { $taskMgrGpuPct = $med; $taskMgrGpuEngine = $etName }
     }
 
-    # Explicit per-LUID GPU Process Memory
+    # Explicit per-LUID GPU Process Memory strictly for nativis PIDs (sum tree per tick per LUID)
     $gpuProcRows = Safe-ImportCsv (Join-Path $dir "gpu-proc-mem.csv")
-    $gpuProcDed = @{}
-    $gpuProcShr = @{}
+    $gpuProcTickDed = @{}
+    $gpuProcTickShr = @{}
     foreach ($gr in $gpuProcRows) {
+        $rPid = ([string]$gr.pid).Trim()
+        if ($natPidSet.Count -gt 0 -and (-not $natPidSet.ContainsKey($rPid))) { continue }
         $tv = 0.0; $bv = 0.0
         if (-not (Try-ParseDouble ([string]$gr.utc_ms) ([ref]$tv))) { continue }
         if ($tv -lt $steadyCutoff) { continue }
         if (-not (Try-ParseDouble ([string]$gr.bytes) ([ref]$bv))) { continue }
         $lu = Normalize-Luid ([string]$gr.luid)
-        $kind = [string]$gr.kind
+        $kind = ([string]$gr.kind).Trim()
         $mb = $bv / 1048576.0
+        $gk = ([string][int64]$tv) + "|" + $lu
         if ($kind -eq "Dedicated") {
-            if (-not $gpuProcDed.ContainsKey($lu)) { $gpuProcDed[$lu] = New-Object System.Collections.Generic.List[double] }
-            $gpuProcDed[$lu].Add($mb)
+            if ($gpuProcTickDed.ContainsKey($gk)) { $gpuProcTickDed[$gk] += $mb } else { $gpuProcTickDed[$gk] = $mb }
         } elseif ($kind -eq "Shared") {
-            if (-not $gpuProcShr.ContainsKey($lu)) { $gpuProcShr[$lu] = New-Object System.Collections.Generic.List[double] }
-            $gpuProcShr[$lu].Add($mb)
+            if ($gpuProcTickShr.ContainsKey($gk)) { $gpuProcTickShr[$gk] += $mb } else { $gpuProcTickShr[$gk] = $mb }
         }
     }
+    $gpuProcDed = @{}
+    $gpuProcShr = @{}
+    foreach ($gk in $gpuProcTickDed.Keys) {
+        $lu = ($gk -split "\|")[1]
+        if (-not $gpuProcDed.ContainsKey($lu)) { $gpuProcDed[$lu] = New-Object System.Collections.Generic.List[double] }
+        $gpuProcDed[$lu].Add($gpuProcTickDed[$gk])
+    }
+    foreach ($gk in $gpuProcTickShr.Keys) {
+        $lu = ($gk -split "\|")[1]
+        if (-not $gpuProcShr.ContainsKey($lu)) { $gpuProcShr[$lu] = New-Object System.Collections.Generic.List[double] }
+        $gpuProcShr[$lu].Add($gpuProcTickShr[$gk])
+    }
+    $gpuProcDedMed = @{}
+    $gpuProcShrMed = @{}
     $extDedMb = 0.0; $extShrMb = 0.0
-    $targetLuid = if (-not [string]::IsNullOrWhiteSpace($dxgiAdapterLuid)) { $dxgiAdapterLuid } elseif ($gpuProcShr.Keys.Count -gt 0) { @($gpuProcShr.Keys)[0] } else { "" }
-    if ($targetLuid -ne "" -and $gpuProcDed.ContainsKey($targetLuid)) { $extDedMb = Get-Percentile $gpuProcDed[$targetLuid] 50.0 }
-    if ($targetLuid -ne "" -and $gpuProcShr.ContainsKey($targetLuid)) { $extShrMb = Get-Percentile $gpuProcShr[$targetLuid] 50.0 }
+    foreach ($lu in $gpuProcDed.Keys) {
+        $m = Get-Percentile $gpuProcDed[$lu] 50.0
+        $gpuProcDedMed[$lu] = $m
+        $extDedMb += $m
+    }
+    foreach ($lu in $gpuProcShr.Keys) {
+        $m = Get-Percentile $gpuProcShr[$lu] 50.0
+        $gpuProcShrMed[$lu] = $m
+        $extShrMb += $m
+    }
 
-    # Cross-check in-app DXGI vs PDH per-LUID
+    $targetLuid = if (-not [string]::IsNullOrWhiteSpace($dxgiAdapterLuid)) { $dxgiAdapterLuid } elseif ($gpuProcShrMed.Keys.Count -gt 0) { @($gpuProcShrMed.Keys)[0] } else { "" }
+    $targetDedMb = if ($targetLuid -ne "" -and $gpuProcDedMed.ContainsKey($targetLuid)) { [double]$gpuProcDedMed[$targetLuid] } else { 0.0 }
+    $targetShrMb = if ($targetLuid -ne "" -and $gpuProcShrMed.ContainsKey($targetLuid)) { [double]$gpuProcShrMed[$targetLuid] } else { 0.0 }
+    $gpuTargetTotMb = $targetDedMb + $targetShrMb
+
+    # Cross-check in-app DXGI (local + nonlocal on target adapter) vs PDH per-LUID (Dedicated + Shared)
     $inAppLocMed = if ($inAppLocalBytes.Count -gt 0) { (Get-Percentile $inAppLocalBytes 50.0) / 1048576.0 } else { $null }
     $inAppNonLocMed = if ($inAppNonLocalBytes.Count -gt 0) { (Get-Percentile $inAppNonLocalBytes 50.0) / 1048576.0 } else { $null }
+    $inAppTotMb = if ($null -ne $inAppLocMed -or $null -ne $inAppNonLocMed) {
+        $(if ($null -ne $inAppLocMed) { [double]$inAppLocMed } else { 0.0 }) + $(if ($null -ne $inAppNonLocMed) { [double]$inAppNonLocMed } else { 0.0 })
+    } else { $null }
     $gpuCrossStatus = "N/A"
-    if ($null -ne $inAppNonLocMed -and $targetLuid -ne "" -and $gpuProcShr.ContainsKey($targetLuid)) {
-        $diff = [Math]::Abs($inAppNonLocMed - $extShrMb)
-        $pct = ($diff / [Math]::Max(1.0, $inAppNonLocMed)) * 100.0
+    if ($null -ne $inAppTotMb -and $targetLuid -ne "" -and ($gpuProcShrMed.ContainsKey($targetLuid) -or $gpuProcDedMed.ContainsKey($targetLuid))) {
+        $diff = [Math]::Abs($inAppTotMb - $gpuTargetTotMb)
+        $pct = ($diff / [Math]::Max(1.0, $inAppTotMb)) * 100.0
         $gpuCrossStatus = if ($pct -gt $CrossCheckWarnPct -and $diff -gt 16.0) { "WARN(gpu_counter_mismatch)" } else { "PASS" }
     }
 
@@ -498,7 +579,7 @@ function Invoke-AnalyzeSingleRun {
         invalid_reason = $invReason
         noisy = $runNoisy
         fps = if ($null -ne $publishFps) { [Math]::Round($publishFps, 2) } else { $null }
-        cpu_pct = if ($natCpu.Count -gt 0) { [Math]::Round((Get-Percentile $natCpu 50.0), 3) } else { $null }
+        cpu_pct = if ($natCpu.Count -gt 0) { [Math]::Round((Get-Mean $natCpu), 3) } else { $null }
         cycles_per_sec = if ($natCyc.Count -gt 0) { [uint64](Get-Percentile $natCyc 50.0) } else { $null }
         pws_mib = if ($pwsActiveList.Count -gt 0) { [Math]::Round((Get-Percentile $pwsActiveList 50.0), 2) } else { $null }
         pws_qws_mib = if ($natQws.Count -gt 0) { [Math]::Round((Get-Percentile $natQws 50.0), 2) } else { $null }
@@ -517,16 +598,18 @@ function Invoke-AnalyzeSingleRun {
         gpu_shr_mib = [Math]::Round($extShrMb, 2)
         gpu_inapp_loc_mib = if ($null -ne $inAppLocMed) { [Math]::Round($inAppLocMed, 2) } else { $null }
         gpu_inapp_nonloc_mib = if ($null -ne $inAppNonLocMed) { [Math]::Round($inAppNonLocMed, 2) } else { $null }
+        gpu_inapp_tot_mib = if ($null -ne $inAppTotMb) { [Math]::Round($inAppTotMb, 2) } else { $null }
+        gpu_target_tot_mib = [Math]::Round($gpuTargetTotMb, 2)
         gpu_cross_status = $gpuCrossStatus
         gpu_pref_override = $gpuPrefOverride
         dxgi_adapter = $dxgiAdapterName
         dxgi_luid = $targetLuid
         sys_avail_mib = if ($sysAvailList.Count -gt 0) { [Math]::Round((Get-Percentile $sysAvailList 50.0), 2) } else { $null }
         sys_ram_delta_mib = $null
-        dwm_cpu_pct = if ($dwmCpu.Count -gt 0) { [Math]::Round((Get-Percentile $dwmCpu 50.0), 3) } else { $null }
+        dwm_cpu_pct = if ($dwmCpu.Count -gt 0) { [Math]::Round((Get-Mean $dwmCpu), 3) } else { $null }
         dwm_cpu_delta_pct = $null
         dwm_mem_mib = if ($dwmPrivWs.Count -gt 0) { [Math]::Round((Get-Percentile $dwmPrivWs 50.0), 2) } else { $null }
-        exp_cpu_pct = if ($expCpu.Count -gt 0) { [Math]::Round((Get-Percentile $expCpu 50.0), 3) } else { $null }
+        exp_cpu_pct = if ($expCpu.Count -gt 0) { [Math]::Round((Get-Mean $expCpu), 3) } else { $null }
         sampler_cpu_pct = if ($samplerCpuList.Count -gt 0) { [Math]::Round((Get-Percentile $samplerCpuList 50.0), 3) } else { $null }
         sys_cpu_pct = if ($sysCpuList.Count -gt 0) { [Math]::Round((Get-Percentile $sysCpuList 50.0), 2) } else { $null }
         sys_freq_mhz = if ($sysFreqList.Count -gt 0) { [Math]::Round((Get-Percentile $sysFreqList 50.0), 0) } else { $null }
@@ -896,12 +979,12 @@ function Invoke-BundleAnalysis {
 
     # Section 14: Counter Cross-Checks
     $md.Add("## 14. Counter Cross-Checks")
-    $md.Add("| Run Dir | PWS Diff % | PWS Status | GPU In-App NonLocal vs PDH Shr (MiB) | GPU Status | GPU Pref Override |")
+    $md.Add("| Run Dir | PWS Diff % | PWS Status | GPU In-App (Loc+NonLoc) vs Target PDH (Ded+Shr) (MiB) | GPU Status | GPU Pref Override |")
     $md.Add("|---|---|---|---|---|---|")
     foreach ($r in $validRuns) {
         $md.Add(("| {0} | {1} | {2} | {3} vs {4} | {5} | {6} |" -f `
             $r.run_dir, (Format-NumOrNa $r.pws_diff_pct "N2"), $r.pws_cross_status,
-            (Format-NumOrNa $r.gpu_inapp_nonloc_mib "N1"), (Format-NumOrNa $r.gpu_shr_mib "N1"), $r.gpu_cross_status, $r.gpu_pref_override))
+            (Format-NumOrNa $r.gpu_inapp_tot_mib "N1"), (Format-NumOrNa $r.gpu_target_tot_mib "N1"), $r.gpu_cross_status, $r.gpu_pref_override))
     }
     $md.Add("")
 
