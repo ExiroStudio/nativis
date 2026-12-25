@@ -3000,6 +3000,7 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "crossbeam-channel",
+ "ffmpeg-next",
  "nativis-asset",
  "nativis-protocol",
  "nativis-rhi",
@@ -3190,6 +3191,7 @@ name = "nativis-ui"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "nativis-core",
  "nativis-ipc",
  "slint",
  "slint-build",

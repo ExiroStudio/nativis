@@ -18,6 +18,7 @@ pub mod event;
 pub mod frame_trace;
 pub mod platform;
 pub mod resource;
+pub mod thumbnail;
 
 pub use clock::MediaClock;
 pub use contract::{Frame, FrameSink, FrameStatus, MediaBackend, MediaCapability, ResourceHandle};

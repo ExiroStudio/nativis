@@ -11,4 +11,5 @@ anyhow           = { workspace = true }
 thiserror        = { workspace = true }
 tracing          = { workspace = true }
 crossbeam-channel = { workspace = true }
+ffmpeg-next = { workspace = true }
 

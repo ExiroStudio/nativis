@@ -8,6 +8,7 @@ slint = { workspace = true }
 nativis-ipc = { workspace = true }
 anyhow = { workspace = true }
 tracing = { workspace = true }
+nativis-core = { path = "../nativis-core/core" }
 
 [build-dependencies]
 slint-build = { workspace = true }
