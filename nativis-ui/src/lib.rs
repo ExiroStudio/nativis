@@ -1,9 +1,9 @@
-use std::path::PathBuf;
 use anyhow::{Context, Result};
 use nativis_core::thumbnail::create_thumbnail;
 use nativis_ipc::{send_command, IpcCommand, IpcResponse};
-use tracing::{info, warn};
 use slint::{Model, ModelRc, VecModel};
+use std::path::PathBuf;
+use tracing::{info, warn};
 
 slint::include_modules!();
 
