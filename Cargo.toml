@@ -36,7 +36,7 @@ authors      = ["Nativis Contributors"]
 [workspace.dependencies]
 # Logging / tracing
 tracing            = "0.1"
-ffmpeg-next = { version = "9", features = ["build", "build-zlib"] }
+ffmpeg-next        = { version = "9", features = ["non-exhaustive-enums"] }
 tracing-subscriber = { version = "0.3", features = ["env-filter", "fmt"] }
 
 # Error handling
@@ -134,6 +134,9 @@ windows-sys = { workspace = true, features = [
     "Win32_Security",
     "Win32_Storage_FileSystem",
 ] }
+
+[profile.dev.package."*"]
+opt-level = 2
 
 [profile.release]
 opt-level = 3

@@ -12,7 +12,8 @@
 //! `nativis_plugin_init()` C entry point.
 
 use nativis_asset::AssetPath;
-use nativis_core::contract::MediaBackend;
+use nativis_core::contract::{MediaBackend, MediaError};
+use nativis_core::Thumbnail;
 use tracing::{debug, warn};
 
 /// A factory function that constructs a `MediaBackend` instance.
@@ -76,6 +77,42 @@ impl PluginManager {
         None
     }
 
+    /// Instantiate one reusable backend probe per registered plugin (for batch queries like thumbnails).
+    pub fn create_probes(&self) -> Vec<Box<dyn MediaBackend>> {
+        self.entries.iter().map(|e| (e.factory)()).collect()
+    }
+
+    /// Generate a thumbnail for `source` using pre-created probes.
+    pub fn thumbnail_with_probes(
+        probes: &[Box<dyn MediaBackend>],
+        source: &AssetPath,
+        width: u32,
+        height: u32,
+    ) -> Result<Option<Thumbnail>, MediaError> {
+        for probe in probes {
+            if probe.supports(source) {
+                return probe.thumbnail(source, width, height);
+            }
+        }
+        Ok(None)
+    }
+
+    /// Generate a thumbnail for a single `source` via the first matching backend.
+    pub fn thumbnail(
+        &self,
+        source: &AssetPath,
+        width: u32,
+        height: u32,
+    ) -> Result<Option<Thumbnail>, MediaError> {
+        for entry in &self.entries {
+            let probe = (entry.factory)();
+            if probe.supports(source) {
+                return probe.thumbnail(source, width, height);
+            }
+        }
+        Ok(None)
+    }
+
     /// Number of registered backends.
     pub fn len(&self) -> usize {
         self.entries.len()
@@ -88,5 +125,75 @@ impl PluginManager {
 impl Default for PluginManager {
     fn default() -> Self {
         Self::new()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use nativis_core::{
+        clock::MediaClock,
+        contract::{FrameStatus, MediaCapability},
+        resource::ResourceManager,
+    };
+    use std::time::Duration;
+
+    struct DummyBackend;
+
+    impl MediaBackend for DummyBackend {
+        fn name(&self) -> &'static str {
+            "dummy"
+        }
+        fn open(
+            &mut self,
+            _: &AssetPath,
+            _: &MediaClock,
+            _: &ResourceManager,
+        ) -> Result<(), MediaError> {
+            Ok(())
+        }
+        fn update(&mut self, _: Duration) -> Result<(), MediaError> {
+            Ok(())
+        }
+        fn current_frame(&self) -> FrameStatus {
+            FrameStatus::Idle
+        }
+        fn capabilities(&self) -> &[MediaCapability] {
+            &[]
+        }
+        fn supports(&self, source: &AssetPath) -> bool {
+            source.extension() == "dummy"
+        }
+        fn close(&mut self) {}
+        fn thumbnail(
+            &self,
+            _: &AssetPath,
+            width: u32,
+            height: u32,
+        ) -> Result<Option<Thumbnail>, MediaError> {
+            Ok(Some(Thumbnail {
+                width,
+                height,
+                rgba: vec![7; width as usize * height as usize * 4],
+            }))
+        }
+    }
+
+    #[test]
+    fn routes_thumbnails_through_matching_probe() {
+        let mut mgr = PluginManager::new();
+        mgr.register("dummy", || Box::new(DummyBackend));
+        let probes = mgr.create_probes();
+
+        let hit = AssetPath::parse("sample.dummy").unwrap();
+        let thumb = PluginManager::thumbnail_with_probes(&probes, &hit, 16, 9)
+            .unwrap()
+            .unwrap();
+        assert_eq!((thumb.width, thumb.height), (16, 9));
+
+        let miss = AssetPath::parse("sample.other").unwrap();
+        assert!(PluginManager::thumbnail_with_probes(&probes, &miss, 16, 9)
+            .unwrap()
+            .is_none());
     }
 }

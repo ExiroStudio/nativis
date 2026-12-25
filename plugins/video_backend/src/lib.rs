@@ -1346,6 +1346,89 @@ impl MediaBackend for VideoBackend {
         self.resources = None;
         info!("VideoBackend: closed");
     }
+
+    fn thumbnail(
+        &self,
+        source: &AssetPath,
+        width: u32,
+        height: u32,
+    ) -> Result<Option<nativis_core::Thumbnail>, MediaError> {
+        let path = source.to_file_path().ok_or_else(|| {
+            MediaError::Open(format!(
+                "VideoBackend requires a local file path, got: {}",
+                source.raw_uri()
+            ))
+        })?;
+
+        let mut input = ffmpeg::format::input(&path)
+            .map_err(|e| MediaError::Open(format!("Cannot open '{}': {}", path.display(), e)))?;
+        let stream = input
+            .streams()
+            .best(MediaType::Video)
+            .ok_or_else(|| MediaError::Open(format!("No video stream in '{}'", path.display())))?;
+        let index = stream.index();
+        let mut decoder = ffmpeg::codec::context::Context::from_parameters(stream.parameters())
+            .map_err(|e| MediaError::Decode(format!("Codec context error: {}", e)))?
+            .decoder()
+            .video()
+            .map_err(|e| MediaError::Decode(format!("Video decoder error: {}", e)))?;
+
+        if input.duration() > 2_000_000 {
+            let _ = input.seek(1_000_000, ..1_000_000);
+        }
+
+        let mut frame = ffmpeg::util::frame::video::Video::empty();
+        let mut have_frame = false;
+        for (pkt_stream, packet) in input.packets() {
+            if pkt_stream.index() != index {
+                continue;
+            }
+            if decoder.send_packet(&packet).is_err() {
+                continue;
+            }
+            if decoder.receive_frame(&mut frame).is_ok() {
+                have_frame = true;
+                break;
+            }
+        }
+        if !have_frame {
+            decoder
+                .send_eof()
+                .map_err(|e| MediaError::Decode(format!("Decoder EOF error: {}", e)))?;
+            decoder
+                .receive_frame(&mut frame)
+                .map_err(|e| MediaError::Decode(format!("No decodable video frame: {}", e)))?;
+        }
+
+        let (src_w, src_h) = (frame.width(), frame.height());
+        let (sw, sh) = nativis_core::thumbnail::cover_scale_dimensions(src_w, src_h, width, height)
+            .ok_or_else(|| MediaError::Decode("Invalid video or thumbnail dimensions".into()))?;
+
+        let mut scaler = Scaler::get(
+            frame.format(),
+            src_w,
+            src_h,
+            Pixel::RGBA,
+            sw,
+            sh,
+            ScaleFlags::FAST_BILINEAR,
+        )
+        .map_err(|e| MediaError::Decode(format!("Thumbnail scaler init failed: {}", e)))?;
+
+        let mut rgba = ffmpeg::util::frame::video::Video::empty();
+        scaler
+            .run(&frame, &mut rgba)
+            .map_err(|e| MediaError::Decode(format!("Thumbnail scale failed: {}", e)))?;
+
+        Ok(nativis_core::thumbnail::center_crop_rgba(
+            rgba.data(0),
+            sw,
+            sh,
+            rgba.stride(0),
+            width,
+            height,
+        ))
+    }
 }
 
 pub fn determine_decode_mode(

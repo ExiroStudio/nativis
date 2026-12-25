@@ -43,6 +43,31 @@ impl ImageBackend {
     }
 }
 
+fn decode_local_image(source: &AssetPath) -> Result<image::DynamicImage, MediaError> {
+    let local_path = source.to_file_path().ok_or_else(|| {
+        MediaError::Open(format!(
+            "Non-local URIs not supported by ImageBackend: {}",
+            source.raw_uri()
+        ))
+    })?;
+
+    let bytes = std::fs::read(&local_path).map_err(|e| {
+        MediaError::Open(format!(
+            "Failed to read file {}: {}",
+            local_path.display(),
+            e
+        ))
+    })?;
+
+    image::load_from_memory(&bytes).map_err(|e| {
+        MediaError::Decode(format!(
+            "Image decode error for {}: {}",
+            source.raw_uri(),
+            e
+        ))
+    })
+}
+
 impl Default for ImageBackend {
     fn default() -> Self {
         Self::new()
@@ -68,30 +93,7 @@ impl MediaBackend for ImageBackend {
         // Retain a clone of the ResourceManager so close() can free the handle later.
         self.resources = Some(resources.clone());
 
-        let local_path = source.to_file_path().ok_or_else(|| {
-            MediaError::Open(format!(
-                "Non-local URIs not supported by ImageBackend: {}",
-                source.raw_uri()
-            ))
-        })?;
-
-        let bytes = std::fs::read(&local_path).map_err(|e| {
-            MediaError::Open(format!(
-                "Failed to read file {}: {}",
-                local_path.display(),
-                e
-            ))
-        })?;
-
-        let dynamic_img = image::load_from_memory(&bytes).map_err(|e| {
-            MediaError::Decode(format!(
-                "Image decode error for {}: {}",
-                source.raw_uri(),
-                e
-            ))
-        })?;
-        // Drop raw compressed file bytes immediately to minimize peak memory
-        drop(bytes);
+        let dynamic_img = decode_local_image(source)?;
 
         let (monitors, bounds_source) = if let Some(res) = self.target_resolution {
             (vec![res], "with_target_resolution")
@@ -268,6 +270,35 @@ impl MediaBackend for ImageBackend {
                 malloc_trim(0);
             }
         }
+    }
+
+    fn thumbnail(
+        &self,
+        source: &AssetPath,
+        width: u32,
+        height: u32,
+    ) -> Result<Option<nativis_core::Thumbnail>, MediaError> {
+        let dynamic_img = decode_local_image(source)?;
+        let (sw, sh) = nativis_core::thumbnail::cover_scale_dimensions(
+            dynamic_img.width(),
+            dynamic_img.height(),
+            width,
+            height,
+        )
+        .ok_or_else(|| MediaError::Decode("Invalid image or thumbnail dimensions".into()))?;
+
+        let resized = dynamic_img
+            .resize_exact(sw, sh, image::imageops::FilterType::Triangle)
+            .into_rgba8();
+        let stride = sw as usize * 4;
+        Ok(nativis_core::thumbnail::center_crop_rgba(
+            resized.as_raw(),
+            sw,
+            sh,
+            stride,
+            width,
+            height,
+        ))
     }
 }
 
@@ -564,6 +595,24 @@ mod tests {
         });
         assert_eq!(bytes, 1920 * 1080 * 4);
         backend_scaled.close();
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_thumbnail_generates_cover_cropped_rgba() {
+        let dir = std::env::temp_dir().join(format!("nativis_img_thumb_{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let img_path = dir.join("thumb_src.png");
+        let img = image::RgbaImage::from_pixel(1200, 1200, image::Rgba([42, 84, 126, 255]));
+        img.save(&img_path).unwrap();
+
+        let asset = AssetPath::parse(img_path.to_str().unwrap()).unwrap();
+        let backend = ImageBackend::new();
+        let thumb = backend.thumbnail(&asset, 384, 216).unwrap().unwrap();
+        assert_eq!((thumb.width, thumb.height), (384, 216));
+        assert_eq!(thumb.rgba.len(), 384 * 216 * 4);
+        assert_eq!(&thumb.rgba[0..4], &[42, 84, 126, 255]);
 
         let _ = std::fs::remove_dir_all(&dir);
     }

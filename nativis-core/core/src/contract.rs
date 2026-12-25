@@ -236,4 +236,17 @@ pub trait MediaBackend: Send + Sync {
     fn next_deadline(&self) -> Option<Duration> {
         None
     }
+
+    /// Generate an RGBA8 thumbnail of `source` fitted/cropped to `width x height`.
+    ///
+    /// Backends override this to extract a representative thumbnail using their own
+    /// decoder. Default returns `Ok(None)` when thumbnail extraction is unsupported.
+    fn thumbnail(
+        &self,
+        _source: &AssetPath,
+        _width: u32,
+        _height: u32,
+    ) -> Result<Option<crate::thumbnail::Thumbnail>, MediaError> {
+        Ok(None)
+    }
 }
