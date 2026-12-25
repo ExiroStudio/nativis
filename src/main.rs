@@ -57,6 +57,14 @@ fn create_platform() -> Box<dyn Platform> {
     Box::new(WindowsPlatform::new())
 }
 
+fn build_plugin_manager() -> PluginManager {
+    let mut plugin_manager = PluginManager::new();
+    plugin_manager.register("image_backend", || Box::new(ImageBackend::new()));
+    #[cfg(any(not(target_os = "windows"), feature = "video"))]
+    plugin_manager.register("video_backend", || Box::new(VideoBackend::new()));
+    plugin_manager
+}
+
 fn main() -> Result<()> {
     tracing_subscriber::fmt::init();
 
@@ -180,7 +188,7 @@ fn main() -> Result<()> {
             "--ui" | "ui" => {
                 let cfg = UserConfig::load();
                 ensure_daemon_running(Some(&cfg.active_wallpaper))?;
-                return nativis_ui::run_ui();
+                return nativis_ui::run_ui(Arc::new(build_plugin_manager()));
             }
 
             _ => {
@@ -225,7 +233,7 @@ fn main() -> Result<()> {
         cfg.active_wallpaper
     );
     ensure_daemon_running(Some(&cfg.active_wallpaper))?;
-    nativis_ui::run_ui()
+    nativis_ui::run_ui(Arc::new(build_plugin_manager()))
 }
 
 /// Ensures the daemon is running; if not, spawns it as a detached background process.
@@ -338,10 +346,7 @@ fn run_daemon(initial_wallpaper: Option<&str>) -> Result<()> {
     let asset_path = AssetPath::parse(initial_uri)
         .unwrap_or_else(|_| AssetPath::parse("CuteBunny.jpg").unwrap());
 
-    let mut plugin_manager = PluginManager::new();
-    plugin_manager.register("image_backend", || Box::new(ImageBackend::new()));
-    #[cfg(any(not(target_os = "windows"), feature = "video"))]
-    plugin_manager.register("video_backend", || Box::new(VideoBackend::new()));
+    let plugin_manager = build_plugin_manager();
 
     let mut backend = plugin_manager
         .open(&asset_path)
@@ -573,10 +578,7 @@ fn handle_ipc_command(
                 };
             }
 
-            let mut plugin_manager = PluginManager::new();
-            plugin_manager.register("image_backend", || Box::new(ImageBackend::new()));
-            #[cfg(any(not(target_os = "windows"), feature = "video"))]
-            plugin_manager.register("video_backend", || Box::new(VideoBackend::new()));
+            let plugin_manager = build_plugin_manager();
 
             // Select the backend by extension only — do NOT call open() here.
             // The conductor will call close() on the old backend then open() on the new one
@@ -722,10 +724,7 @@ fn run_decode_worker(media_path: &str) -> Result<()> {
         media_path
     );
     let asset_path = AssetPath::parse(media_path)?;
-    let mut plugin_manager = PluginManager::new();
-    #[cfg(any(not(target_os = "windows"), feature = "video"))]
-    plugin_manager.register("video_backend", || Box::new(VideoBackend::new()));
-    plugin_manager.register("image_backend", || Box::new(ImageBackend::new()));
+    let plugin_manager = build_plugin_manager();
 
     let mut backend = plugin_manager
         .open(&asset_path)
