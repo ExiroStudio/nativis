@@ -29,7 +29,7 @@ members = [
 [workspace.package]
 version      = "0.1.0"
 edition      = "2021"
-license      = "MIT OR Apache-2.0"
+license      = "Apache-2.0"
 authors      = ["Nativis Contributors"]
 
 # ── Shared dependency versions ──────────────────────────────────────────────
@@ -96,6 +96,7 @@ nativis-platform-windows = { path = "nativis-platform/windows" }
 name    = "nativis"
 version.workspace = true
 edition.workspace = true
+license.workspace = true
 
 [features]
 default = ["video"]

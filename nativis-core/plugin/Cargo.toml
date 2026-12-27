@@ -2,6 +2,7 @@
 name    = "nativis-plugin"
 version.workspace = true
 edition.workspace = true
+license.workspace = true
 
 [dependencies]
 nativis-core  = { workspace = true }

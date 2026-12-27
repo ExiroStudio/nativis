@@ -2,6 +2,7 @@
 name    = "nativis-rhi"
 version.workspace = true
 edition.workspace = true
+license.workspace = true
 
 [dependencies]
 wgpu              = { workspace = true }
