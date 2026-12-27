@@ -66,30 +66,13 @@ fn build_plugin_manager() -> PluginManager {
 }
 
 fn prepare_ui_wallpapers(plugin_manager: &PluginManager) -> Vec<nativis_core::WallpaperEntry> {
-    let mut entries: Vec<nativis_core::WallpaperEntry> = [
-        ("arlenchino.mp4", "video"),
-        ("video4k.mp4", "video"),
-        ("CuteBunny.jpg", "image"),
-        ("arona.mp4", "video"),
-        ("WallpaperSunna.jpg", "image"),
-        ("remielle.mp4", "video"),
-        ("1080.mp4", "video"),
-    ]
-    .into_iter()
-    .map(|(name, media_type)| nativis_core::WallpaperEntry {
-        name: name.to_string(),
-        path: name.to_string(),
-        media_type: media_type.to_string(),
-        thumbnail: None,
-    })
-    .collect();
-
-    plugin_manager.populate_wallpapers_thumbnails(
-        &mut entries,
+    let dirs = PluginManager::default_search_dirs();
+    let dir_refs: Vec<&std::path::Path> = dirs.iter().map(|p| p.as_path()).collect();
+    plugin_manager.discover_wallpapers_with_thumbnails(
+        &dir_refs,
         nativis_plugin::thumbnail::DEFAULT_THUMB_WIDTH,
         nativis_plugin::thumbnail::DEFAULT_THUMB_HEIGHT,
-    );
-    entries
+    )
 }
 
 fn apply_wallpaper_via_ipc(target_path: &str) {

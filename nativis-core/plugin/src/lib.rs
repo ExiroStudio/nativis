@@ -135,6 +135,93 @@ impl PluginManager {
         thumbnail::populate_wallpapers_thumbnails(self, entries, width, height);
     }
 
+    /// Default wallpaper search directories (`NATIVIS_WALLPAPER_DIR`, cwd, user data wallpapers dir).
+    pub fn default_search_dirs() -> Vec<std::path::PathBuf> {
+        let mut candidates = Vec::new();
+        if let Ok(env_dirs) = std::env::var("NATIVIS_WALLPAPER_DIR") {
+            for dir in std::env::split_paths(&env_dirs) {
+                if !dir.as_os_str().is_empty() {
+                    candidates.push(dir);
+                }
+            }
+        }
+        candidates.push(std::path::PathBuf::from("."));
+
+        #[cfg(windows)]
+        if let Ok(local) = std::env::var("LOCALAPPDATA") {
+            if !local.is_empty() {
+                candidates.push(
+                    std::path::Path::new(&local)
+                        .join("nativis")
+                        .join("wallpapers"),
+                );
+            }
+        }
+        #[cfg(not(windows))]
+        {
+            let data_dir = std::env::var("XDG_DATA_HOME")
+                .ok()
+                .filter(|s| !s.is_empty())
+                .map(std::path::PathBuf::from)
+                .unwrap_or_else(|| {
+                    let home = std::env::var("HOME").unwrap_or_else(|_| "/tmp".to_string());
+                    std::path::Path::new(&home).join(".local/share")
+                });
+            candidates.push(data_dir.join("nativis").join("wallpapers"));
+        }
+
+        let mut seen = std::collections::HashSet::new();
+        let mut result = Vec::new();
+        for dir in candidates {
+            if !dir.is_dir() {
+                continue;
+            }
+            let key = std::fs::canonicalize(&dir).unwrap_or_else(|_| dir.clone());
+            if seen.insert(key) {
+                result.push(dir);
+            }
+        }
+        result
+    }
+
+    /// Ask every registered plugin to discover wallpapers it supports, deduplicate, and sort.
+    pub fn discover_wallpapers(&self, search_dirs: &[&std::path::Path]) -> Vec<WallpaperEntry> {
+        let probes = self.create_probes();
+        let mut seen = std::collections::HashSet::new();
+        let mut entries = Vec::new();
+
+        for probe in &probes {
+            for entry in probe.discover_wallpapers(search_dirs) {
+                let key = std::fs::canonicalize(&entry.path)
+                    .map(|p| p.to_string_lossy().into_owned())
+                    .unwrap_or_else(|_| entry.path.clone());
+                if seen.insert(key) {
+                    entries.push(entry);
+                }
+            }
+        }
+
+        entries.sort_by(|a, b| {
+            a.name
+                .to_lowercase()
+                .cmp(&b.name.to_lowercase())
+                .then_with(|| a.path.cmp(&b.path))
+        });
+        entries
+    }
+
+    /// Discover wallpapers from all registered plugins and populate their thumbnails.
+    pub fn discover_wallpapers_with_thumbnails(
+        &self,
+        search_dirs: &[&std::path::Path],
+        width: u32,
+        height: u32,
+    ) -> Vec<WallpaperEntry> {
+        let mut entries = self.discover_wallpapers(search_dirs);
+        self.populate_wallpapers_thumbnails(&mut entries, width, height);
+        entries
+    }
+
     /// Number of registered backends.
     pub fn len(&self) -> usize {
         self.entries.len()
@@ -183,8 +270,14 @@ mod tests {
         fn capabilities(&self) -> &[MediaCapability] {
             &[]
         }
+        fn media_type(&self) -> &'static str {
+            "dummy"
+        }
         fn supports(&self, source: &AssetPath) -> bool {
             source.extension() == "dummy"
+        }
+        fn discover_wallpapers(&self, search_dirs: &[&std::path::Path]) -> Vec<WallpaperEntry> {
+            nativis_core::thumbnail::scan_dir_entries(self, search_dirs)
         }
         fn close(&mut self) {}
         fn thumbnail(
@@ -217,5 +310,26 @@ mod tests {
         assert!(PluginManager::thumbnail_with_probes(&probes, &miss, 16, 9)
             .unwrap()
             .is_none());
+    }
+
+    #[test]
+    fn discovers_and_populates_wallpapers_from_plugins_without_duplicates() {
+        let dir = std::env::temp_dir().join(format!("nativis_plugin_disc_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("alpha.dummy"), b"a").unwrap();
+        std::fs::write(dir.join("ignored.txt"), b"b").unwrap();
+
+        let mut mgr = PluginManager::new();
+        mgr.register("dummy", || Box::new(DummyBackend));
+        mgr.register("dummy_dup", || Box::new(DummyBackend));
+
+        let entries = mgr.discover_wallpapers_with_thumbnails(&[dir.as_path()], 16, 9);
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0].name, "alpha.dummy");
+        assert_eq!(entries[0].media_type, "dummy");
+        assert_eq!(entries[0].thumbnail.as_ref().unwrap().width, 16);
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

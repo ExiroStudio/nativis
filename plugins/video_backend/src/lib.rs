@@ -1053,11 +1053,22 @@ impl MediaBackend for VideoBackend {
         "video_backend"
     }
 
+    fn media_type(&self) -> &'static str {
+        "video"
+    }
+
     fn supports(&self, source: &AssetPath) -> bool {
         matches!(
             source.extension(),
             "mp4" | "mkv" | "webm" | "avi" | "mov" | "ts" | "flv" | "m4v" | "wmv"
         )
+    }
+
+    fn discover_wallpapers(
+        &self,
+        search_dirs: &[&std::path::Path],
+    ) -> Vec<nativis_core::WallpaperEntry> {
+        nativis_core::thumbnail::scan_dir_entries(self, search_dirs)
     }
 
     fn capabilities(&self) -> &[MediaCapability] {

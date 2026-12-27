@@ -242,9 +242,20 @@ impl MediaBackend for ImageBackend {
         CAPABILITIES
     }
 
+    fn media_type(&self) -> &'static str {
+        "image"
+    }
+
     fn supports(&self, source: &AssetPath) -> bool {
         let ext = source.extension();
         matches!(ext, "png" | "jpg" | "jpeg" | "webp" | "bmp" | "gif" | "tga")
+    }
+
+    fn discover_wallpapers(
+        &self,
+        search_dirs: &[&std::path::Path],
+    ) -> Vec<nativis_core::WallpaperEntry> {
+        nativis_core::thumbnail::scan_dir_entries(self, search_dirs)
     }
 
     fn close(&mut self) {
