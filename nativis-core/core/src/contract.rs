@@ -237,6 +237,21 @@ pub trait MediaBackend: Send + Sync {
         None
     }
 
+    /// Human-readable media category label for UI display (e.g. `"image"`, `"video"`).
+    fn media_type(&self) -> &'static str {
+        "media"
+    }
+
+    /// Discover wallpapers in `search_dirs` (or plugin-specific sources) that this backend can process.
+    ///
+    /// Plugins scan or enumerate what they support without requiring engine changes.
+    fn discover_wallpapers(
+        &self,
+        _search_dirs: &[&std::path::Path],
+    ) -> Vec<crate::thumbnail::WallpaperEntry> {
+        Vec::new()
+    }
+
     /// Generate an RGBA8 thumbnail of `source` fitted/cropped to `width x height`.
     ///
     /// Backends override this to extract a representative thumbnail using their own

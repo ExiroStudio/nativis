@@ -28,4 +28,4 @@ pub use resource::{
     CpuBuffer, DisplayBoundsResource, DisplayOutputSize, GpuDeviceResource, GpuTextureResource,
     Resource, ResourceManager, MAX_DISPLAY_OUTPUTS,
 };
-pub use thumbnail::Thumbnail;
+pub use thumbnail::{Thumbnail, WallpaperEntry};

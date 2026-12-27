@@ -11,6 +11,15 @@ pub struct Thumbnail {
     pub rgba: Vec<u8>,
 }
 
+/// Complete UI-ready wallpaper metadata paired with an optional pre-rendered thumbnail.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WallpaperEntry {
+    pub name: String,
+    pub path: String,
+    pub media_type: String,
+    pub thumbnail: Option<Thumbnail>,
+}
+
 /// Computes `(scaled_width, scaled_height)` that covers `target_w x target_h`
 /// while preserving the source aspect ratio.
 pub fn cover_scale_dimensions(
@@ -69,6 +78,48 @@ pub fn center_crop_rgba(
         height: target_h,
         rgba,
     })
+}
+
+/// Scans `search_dirs` (non-recursively) and returns [`WallpaperEntry`] items supported by `backend`.
+pub fn scan_dir_entries(
+    backend: &dyn crate::contract::MediaBackend,
+    search_dirs: &[&std::path::Path],
+) -> Vec<WallpaperEntry> {
+    let mut entries = Vec::new();
+    for dir in search_dirs {
+        let Ok(read_dir) = std::fs::read_dir(dir) else {
+            continue;
+        };
+        for item in read_dir.flatten() {
+            let path = item.path();
+            if !path.is_file() {
+                continue;
+            }
+            let raw = path.to_string_lossy();
+            let clean_path = raw
+                .strip_prefix("./")
+                .or_else(|| raw.strip_prefix(".\\"))
+                .unwrap_or(&raw)
+                .to_string();
+            let Ok(asset_path) = nativis_asset::AssetPath::parse(&clean_path) else {
+                continue;
+            };
+            if !backend.supports(&asset_path) {
+                continue;
+            }
+            let name = path
+                .file_name()
+                .map(|n| n.to_string_lossy().into_owned())
+                .unwrap_or_else(|| clean_path.clone());
+            entries.push(WallpaperEntry {
+                name,
+                path: clean_path,
+                media_type: backend.media_type().to_string(),
+                thumbnail: None,
+            });
+        }
+    }
+    entries
 }
 
 #[cfg(test)]
