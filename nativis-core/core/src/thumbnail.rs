@@ -11,6 +11,15 @@ pub struct Thumbnail {
     pub rgba: Vec<u8>,
 }
 
+/// Complete UI-ready wallpaper metadata paired with an optional pre-rendered thumbnail.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WallpaperEntry {
+    pub name: String,
+    pub path: String,
+    pub media_type: String,
+    pub thumbnail: Option<Thumbnail>,
+}
+
 /// Computes `(scaled_width, scaled_height)` that covers `target_w x target_h`
 /// while preserving the source aspect ratio.
 pub fn cover_scale_dimensions(

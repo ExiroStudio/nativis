@@ -65,6 +65,66 @@ fn build_plugin_manager() -> PluginManager {
     plugin_manager
 }
 
+fn prepare_ui_wallpapers(plugin_manager: &PluginManager) -> Vec<nativis_core::WallpaperEntry> {
+    let mut entries: Vec<nativis_core::WallpaperEntry> = [
+        ("arlenchino.mp4", "video"),
+        ("video4k.mp4", "video"),
+        ("CuteBunny.jpg", "image"),
+        ("arona.mp4", "video"),
+        ("WallpaperSunna.jpg", "image"),
+        ("remielle.mp4", "video"),
+        ("1080.mp4", "video"),
+    ]
+    .into_iter()
+    .map(|(name, media_type)| nativis_core::WallpaperEntry {
+        name: name.to_string(),
+        path: name.to_string(),
+        media_type: media_type.to_string(),
+        thumbnail: None,
+    })
+    .collect();
+
+    plugin_manager.populate_wallpapers_thumbnails(
+        &mut entries,
+        nativis_plugin::thumbnail::DEFAULT_THUMB_WIDTH,
+        nativis_plugin::thumbnail::DEFAULT_THUMB_HEIGHT,
+    );
+    entries
+}
+
+fn apply_wallpaper_via_ipc(target_path: &str) {
+    info!("UI requested to apply wallpaper: {}", target_path);
+    let cmd = IpcCommand::SetWallpaper {
+        uri: target_path.to_string(),
+        monitor: None,
+        scaling: None,
+    };
+    match send_command(&cmd) {
+        Ok(IpcResponse::Ok { message }) => {
+            info!("Daemon applied wallpaper: {}", message);
+        }
+        Ok(IpcResponse::Error { message }) => {
+            warn!("Daemon reported error applying wallpaper: {}", message);
+        }
+        Ok(other) => {
+            info!("Daemon response: {:?}", other);
+        }
+        Err(e) => {
+            warn!(
+                "Could not reach daemon via IPC ({}). Engine may be offline.",
+                e
+            );
+        }
+    }
+}
+
+fn launch_ui(default_wallpaper: Option<&str>) -> Result<()> {
+    ensure_daemon_running(default_wallpaper)?;
+    let plugin_manager = build_plugin_manager();
+    let wallpapers = prepare_ui_wallpapers(&plugin_manager);
+    nativis_ui::run_ui(wallpapers, apply_wallpaper_via_ipc)
+}
+
 fn main() -> Result<()> {
     tracing_subscriber::fmt::init();
 
@@ -187,8 +247,7 @@ fn main() -> Result<()> {
             }
             "--ui" | "ui" => {
                 let cfg = UserConfig::load();
-                ensure_daemon_running(Some(&cfg.active_wallpaper))?;
-                return nativis_ui::run_ui(Arc::new(build_plugin_manager()));
+                return launch_ui(Some(&cfg.active_wallpaper));
             }
 
             _ => {
@@ -232,8 +291,7 @@ fn main() -> Result<()> {
         "No arguments provided. Launching Nativis Modern UI with saved wallpaper: {}",
         cfg.active_wallpaper
     );
-    ensure_daemon_running(Some(&cfg.active_wallpaper))?;
-    nativis_ui::run_ui(Arc::new(build_plugin_manager()))
+    launch_ui(Some(&cfg.active_wallpaper))
 }
 
 /// Ensures the daemon is running; if not, spawns it as a detached background process.

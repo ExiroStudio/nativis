@@ -3190,10 +3190,7 @@ name = "nativis-ui"
 version = "0.1.0"
 dependencies = [
  "anyhow",
- "nativis-asset",
  "nativis-core",
- "nativis-ipc",
- "nativis-plugin",
  "slint",
  "slint-build",
  "tracing",

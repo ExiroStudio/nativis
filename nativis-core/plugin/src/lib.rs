@@ -11,9 +11,11 @@
 //! Dynamic (.so/.dll) backends will call the same function from their
 //! `nativis_plugin_init()` C entry point.
 
+pub mod thumbnail;
+
 use nativis_asset::AssetPath;
 use nativis_core::contract::{MediaBackend, MediaError};
-use nativis_core::Thumbnail;
+use nativis_core::{Thumbnail, WallpaperEntry};
 use tracing::{debug, warn};
 
 /// A factory function that constructs a `MediaBackend` instance.
@@ -111,6 +113,26 @@ impl PluginManager {
             }
         }
         Ok(None)
+    }
+
+    /// Resolve thumbnails for `paths` using disk cache + bounded parallel workers.
+    pub fn resolve_thumbnails(
+        &self,
+        paths: &[String],
+        width: u32,
+        height: u32,
+    ) -> Vec<Option<Thumbnail>> {
+        thumbnail::resolve_thumbnails(self, paths, width, height)
+    }
+
+    /// Populate `thumbnail` on every [`WallpaperEntry`] in place.
+    pub fn populate_wallpapers_thumbnails(
+        &self,
+        entries: &mut [WallpaperEntry],
+        width: u32,
+        height: u32,
+    ) {
+        thumbnail::populate_wallpapers_thumbnails(self, entries, width, height);
     }
 
     /// Number of registered backends.
