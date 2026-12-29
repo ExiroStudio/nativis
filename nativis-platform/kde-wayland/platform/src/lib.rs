@@ -21,6 +21,10 @@ const CONFIG_QML: &[u8] =
 const QMLDIR: &[u8] = include_bytes!("../../../../platforms/kde-wayland/contents/ui/qmldir");
 const MAIN_XML: &[u8] =
     include_bytes!("../../../../platforms/kde-wayland/contents/config/main.xml");
+const ROOT_LICENSE: &[u8] = include_bytes!("../../../../LICENSE");
+const THIRD_PARTY_NOTICES: &[u8] = include_bytes!("../../../../THIRD_PARTY_NOTICES.md");
+const QT_LGPL_3_0: &[u8] = include_bytes!("../../../../licenses/LGPL-3.0.txt");
+const QT_GPL_3_0: &[u8] = include_bytes!("../../../../licenses/GPL-3.0.txt");
 include!(concat!(env!("OUT_DIR"), "/embedded_bundle.rs"));
 
 fn install_embedded_bundle(target_dir: &Path) -> Result<()> {
@@ -37,11 +41,20 @@ fn install_embedded_bundle(target_dir: &Path) -> Result<()> {
 
     let ui_dir = target_dir.join("contents/ui");
     let config_dir = target_dir.join("contents/config");
+    let licenses_dir = target_dir.join("licenses");
     fs::create_dir_all(&ui_dir)?;
     fs::create_dir_all(&config_dir)?;
+    fs::create_dir_all(&licenses_dir)?;
 
     fs::write(target_dir.join("metadata.json"), METADATA_JSON)?;
     fs::write(target_dir.join("manifest.toml"), MANIFEST_TOML)?;
+    fs::write(target_dir.join("LICENSE"), ROOT_LICENSE)?;
+    fs::write(
+        target_dir.join("THIRD_PARTY_NOTICES.md"),
+        THIRD_PARTY_NOTICES,
+    )?;
+    fs::write(licenses_dir.join("LGPL-3.0.txt"), QT_LGPL_3_0)?;
+    fs::write(licenses_dir.join("GPL-3.0.txt"), QT_GPL_3_0)?;
     fs::write(config_dir.join("main.xml"), MAIN_XML)?;
 
     fs::write(ui_dir.join("main.qml"), MAIN_QML)?;

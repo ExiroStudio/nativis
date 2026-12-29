@@ -2,7 +2,9 @@
 name = "nativis-ui"
 version.workspace = true
 edition.workspace = true
-license = "GPL-3.0-only"
+# Slint is used under LicenseRef-Slint-Royalty-free-2.0 (desktop/mobile/web applications ONLY;
+# embedded systems excluded), fulfilled via AboutSlint in the top-level About dialog.
+license.workspace = true
 
 [dependencies]
 slint = { workspace = true }

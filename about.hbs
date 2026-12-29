@@ -1,0 +1,63 @@
+# Third-Party Notices
+
+Nativis is licensed under the **Apache License, Version 2.0** (see [`LICENSE`](LICENSE)).
+
+Official release builds and source builds link against or bundle third-party libraries and Rust crates listed below. Full license texts for non-Rust components are also included in the [`licenses/`](licenses/) directory shipped with every release.
+
+---
+
+## Native & UI Runtime Dependencies
+
+### Slint (UI Toolkit, v1.18.1)
+
+* **Crates:** `slint`, `slint-build`, `slint-macros`, `i-slint-backend-selector`, `i-slint-backend-winit`, `i-slint-common`, `i-slint-compiler`, `i-slint-core`, `i-slint-core-macros`, `i-slint-renderer-femtovg`, `i-slint-renderer-software` (`1.18.1`)
+* **License:** `LicenseRef-Slint-Royalty-free-2.0` — Slint Royalty-free Desktop, Mobile, and Web Applications License, Version 2.0 (SixtyFPS GmbH)
+* **Full Text:** [`licenses/LicenseRef-Slint-Royalty-free-2.0.md`](licenses/LicenseRef-Slint-Royalty-free-2.0.md)
+* **Scope & Attribution:** Used for desktop applications only (not embedded systems). Attribution is provided via the `AboutSlint` widget in the application's About dialog (accessible from the top bar).
+
+### FFmpeg
+
+* **License:** GNU Lesser General Public License, Version 2.1 or later (`LGPL-2.1-or-later`)
+* **Full Text:** [`licenses/LGPL-2.1.txt`](licenses/LGPL-2.1.txt)
+* **Notes:** Official Nativis release binaries bundle a minimal custom build configured with `--disable-gpl --disable-version3 --disable-nonfree --disable-everything` and only the VP8, VP9, and AV1 decoders/parsers/hardware-accelerators (`libdav1d`, `vp8`, `vp9`, `av1`), without bundled H.264 or HEVC decoders. Source builds without `bundle-ffmpeg` dynamically link the system FFmpeg library.
+* **Source & Relinking:** Exact FFmpeg and `dav1d` source archives and build scripts (`scripts/build-ffmpeg.sh`) are published with each release. On Linux where FFmpeg is statically linked into the `nativis` binary, users can rebuild and relink using those release source archives and build script per LGPL-2.1 Section 6.
+
+### dav1d (VideoLAN AV1 Decoder)
+
+* **License:** BSD 2-Clause "Simplified" License (`BSD-2-Clause`)
+* **Full Text:** [`licenses/dav1d-COPYING.txt`](licenses/dav1d-COPYING.txt)
+* **Notes:** Statically linked into the minimal FFmpeg build shipped in official releases for software baseline AV1 decoding (`libdav1d`).
+
+### Qt 5 / Qt 6 & KDE Frameworks (Linux Plasma Wallpaper Plugins)
+
+* **License:** `LGPL-3.0-only` (upstream Qt / KDE Plasma libraries dynamically linked at runtime by `libnativisplugin.so`; certain optional Qt modules upstream are `GPL-3.0-only`)
+* **Full Text:** [`licenses/LGPL-3.0.txt`](licenses/LGPL-3.0.txt) and [`licenses/GPL-3.0.txt`](licenses/GPL-3.0.txt)
+* **Notes:** Nativis QML and C++ plugin sources in `platforms/kde-wayland/` and `platforms/kde-x11/` are licensed under `Apache-2.0` and dynamically link against the user's system-installed Qt (`Qt5`/`Qt6` `Core`, `Gui`, `Qml`, `Quick`) and KDE Plasma libraries.
+
+---
+
+## Rust Crate License Overview
+
+This section is reproducibly generated with `cargo-about` (`cargo about generate --locked --workspace --target x86_64-unknown-linux-gnu --target x86_64-pc-windows-msvc about.hbs -o THIRD_PARTY_NOTICES.md`).
+
+{{#each overview}}
+* **{{{name}}}** (`{{id}}`): {{count}} crate entries
+{{/each}}
+
+---
+
+## Rust Crate License Texts
+
+{{#each licenses}}
+### {{{name}}} (`{{{id}}}`)
+
+**Used by:**
+{{#each used_by}}
+* `{{{crate.name}}} {{{crate.version}}}`{{#if crate.repository}} ({{{crate.repository}}}){{/if}}
+{{/each}}
+
+```text
+{{{text}}}
+```
+
+{{/each}}

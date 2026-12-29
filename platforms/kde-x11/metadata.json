@@ -10,6 +10,7 @@
         "Description": "High-performance multimedia wallpaper engine",
         "Icon": "preferences-desktop-wallpaper",
         "Id": "com.nativis.wallpaper",
+        "License": "Apache-2.0",
         "Name": "Nativis Wallpaper",
         "ServiceTypes": [
             "Plasma/Wallpaper"

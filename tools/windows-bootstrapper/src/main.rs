@@ -8,8 +8,24 @@ use flate2::read::GzDecoder;
 use tar::Archive;
 
 const PAYLOAD: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/payload.tar.gz"));
+const LICENSE_TEXT: &str = include_str!("../../../LICENSE");
+const THIRD_PARTY_NOTICES_TEXT: &str = include_str!("../../../THIRD_PARTY_NOTICES.md");
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
+    if let Some(arg) = env::args().nth(1) {
+        match arg.as_str() {
+            "--license" | "license" => {
+                print!("{}", LICENSE_TEXT);
+                return Ok(());
+            }
+            "--notices" | "notices" => {
+                print!("{}", THIRD_PARTY_NOTICES_TEXT);
+                return Ok(());
+            }
+            _ => {}
+        }
+    }
+
     if PAYLOAD.is_empty() {
         eprintln!(
             "Error: Nativis standalone package payload is empty. Build with NATIVIS_PAYLOAD set."

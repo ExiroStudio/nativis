@@ -1,4 +1,4 @@
-name: Build and Release (Linux)
+name: Build and Release
 
 on:
   push:
@@ -29,15 +29,19 @@ jobs:
 
       - name: Install Build Dependencies
         run: |
-          sudo add-apt-repository -y universe || true
+          export DEBIAN_FRONTEND=noninteractive
           sudo apt-get update
           sudo apt-get install -y \
             build-essential \
             cmake \
+            meson \
+            ninja-build \
             pkg-config \
             nasm \
             clang \
             libclang-dev \
+            libva-dev \
+            libdrm-dev \
             qtbase5-dev \
             qtdeclarative5-dev \
             libqt5opengl5-dev \
@@ -51,6 +55,18 @@ jobs:
             libfreetype-dev \
             libwayland-dev
 
+      - name: Build Minimal LGPL-2.1 FFmpeg + dav1d (Linux with VAAPI)
+        env:
+          FFMPEG_MARCH: x86-64
+          FFMPEG_MTUNE: generic
+        run: |
+          mkdir -p dist/sources
+          bash scripts/build-ffmpeg.sh \
+            --target linux \
+            --prefix "$PWD/target/ffmpeg-install-linux" \
+            --sources-out "$PWD/dist/sources"
+          cp scripts/build-ffmpeg.sh dist/sources/build-ffmpeg.sh
+
       - name: Assemble Platform Bundles (KDE Plasma 5 & 6)
         run: |
           export PATH="/usr/lib/qt6/bin:$PATH"
@@ -58,9 +74,15 @@ jobs:
 
       - name: Build Standalone Engine Binary
         env:
-          FFMPEG_MARCH: x86-64
-          FFMPEG_MTUNE: generic
-        run: cargo build --release --bin nativis --target x86_64-unknown-linux-gnu --features nativis-plugin-video/bundle-ffmpeg
+          PKG_CONFIG_PATH: ${{ github.workspace }}/target/ffmpeg-install-linux/lib/pkgconfig
+        run: cargo build --release --bin nativis --target x86_64-unknown-linux-gnu --features nativis-plugin-video/bundle-ffmpeg,nativis-plugin-video/vaapi
+
+      - name: Verify LGPL-2.1 FFmpeg & Forbidden Codec Gate (Linux)
+        env:
+          PKG_CONFIG_PATH: ${{ github.workspace }}/target/ffmpeg-install-linux/lib/pkgconfig
+        run: |
+          cargo test --release -p nativis-plugin-video --features bundle-ffmpeg,vaapi
+          ./target/x86_64-unknown-linux-gnu/release/nativis --verify-ffmpeg
 
       - name: Prepare Single Binary Release Asset
         run: |
@@ -69,9 +91,9 @@ jobs:
           strip dist/nativis-linux-x86_64
           chmod +x dist/nativis-linux-x86_64
 
-          # Also package complete tarball including desktop platform bundles (KDE Plasma 5 & 6)
+          # Also package complete tarball including license notices, CC0 sample assets, and desktop platform bundles (KDE Plasma 5 & 6)
           cp dist/nativis-linux-x86_64 nativis
-          tar -czf dist/nativis-linux-x86_64.tar.gz nativis platforms/
+          tar -czf dist/nativis-linux-x86_64.tar.gz nativis LICENSE THIRD_PARTY_NOTICES.md licenses/ assets/samples/ platforms/
           rm nativis
 
           # Compute SHA-256 checksums
@@ -84,7 +106,15 @@ jobs:
         uses: actions/upload-artifact@v4
         with:
           name: nativis-linux-x86_64-binary
-          path: dist/*
+          path: |
+            dist/nativis-linux-x86_64*
+          retention-days: 7
+
+      - name: Upload FFmpeg + dav1d Sources
+        uses: actions/upload-artifact@v4
+        with:
+          name: ffmpeg-dav1d-sources
+          path: dist/sources/*
           retention-days: 7
 
   build-windows:
@@ -105,45 +135,56 @@ jobs:
         with:
           key: ${{ runner.os }}-cargo-release
 
-      - name: Cache FFmpeg Development Libraries (Windows MSVC)
-        uses: actions/cache@v4
-        with:
-          path: C:\ffmpeg
-          key: win-ffmpeg-autobuild-2026-12-15-12-47-171a3a20
+      - name: Setup MSVC Environment
+        uses: ilammy/msvc-dev-cmd@v1
 
-      - name: Install FFmpeg Development Libraries (Windows MSVC)
+      - name: Setup MSYS2 (MinGW64 Build Toolchain for FFmpeg + dav1d)
+        uses: msys2/setup-msys2@v2
+        with:
+          msystem: MINGW64
+          update: false
+          install: >-
+            git
+            mingw-w64-x86_64-gcc
+            mingw-w64-x86_64-meson
+            mingw-w64-x86_64-ninja
+            mingw-w64-x86_64-nasm
+            mingw-w64-x86_64-pkgconf
+            make
+            diffutils
+
+      - name: Build Minimal LGPL-2.1 FFmpeg + dav1d (Windows Shared + D3D11VA)
+        shell: msys2 {0}
+        env:
+          FFMPEG_MARCH: x86-64
+          FFMPEG_MTUNE: generic
+        run: bash scripts/build-ffmpeg.sh --target windows --prefix /c/ffmpeg-minimal
+
+      - name: Configure FFmpeg Environment (Windows)
         shell: pwsh
         run: |
           $ErrorActionPreference = "Stop"
-          # C7: Pin immutable dated release matching ffmpeg-sys-next 9.x with SHA-256 integrity verification
-          $url = "https://github.com/FFmpeg-Builds/FFmpeg-Builds/releases/download/autobuild-2026-12-15-12-47/ffmpeg-n9.1-36-g6a99270c64-win64-gpl-shared-9.1.zip"
-          $expectedHash = "171a3a20c782dcb47131bd6c3b09398bae2ca4bbed8bc8a68bab425ea197869c"
-          if (-not (Test-Path "C:\ffmpeg") -or $null -eq (Get-ChildItem -Path "C:\ffmpeg" -Directory -ErrorAction SilentlyContinue | Select-Object -First 1)) {
-              Write-Host "Downloading FFmpeg 9.1 shared build from $url..."
-              Invoke-WebRequest -Uri $url -OutFile "ffmpeg.zip"
-              $actualHash = (Get-FileHash -Algorithm SHA256 "ffmpeg.zip").Hash.ToLower()
-              if ($actualHash -ne $expectedHash) {
-                  throw "FFmpeg download checksum mismatch! Expected $expectedHash, got $actualHash"
-              }
-              Expand-Archive -Path "ffmpeg.zip" -DestinationPath "C:\ffmpeg"
-          } else {
-              Write-Host "Using cached FFmpeg installation in C:\ffmpeg"
+          Get-ChildItem "C:\ffmpeg-minimal\lib\*.def" -ErrorAction SilentlyContinue | ForEach-Object {
+            $base = ($_.BaseName -replace '-\d+$', '')
+            $libOut = "C:\ffmpeg-minimal\lib\$base.lib"
+            if (-not (Test-Path $libOut)) {
+              lib.exe /NOLOGO /MACHINE:X64 "/DEF:$($_.FullName)" "/OUT:$libOut"
+            }
           }
-          $extractedDir = Get-ChildItem -Path "C:\ffmpeg" -Directory | Select-Object -First 1 -ExpandProperty FullName
-          Write-Host "Setting FFMPEG_DIR=$extractedDir"
-
-          # Remove hwcontext_cuda.h to prevent bindgen failure with un-stubbed CUarray in FFmpeg master
-          $cudaH = Join-Path $extractedDir "include\libavutil\hwcontext_cuda.h"
-          if (Test-Path $cudaH) {
-              Write-Host "Removing $cudaH to avoid CUDA SDK dependency in bindgen..."
-              Remove-Item $cudaH -Force
-          }
-
-          echo "FFMPEG_DIR=$extractedDir" >> $env:GITHUB_ENV
-          echo "$extractedDir\bin" >> $env:GITHUB_PATH
+          echo "FFMPEG_DIR=C:\ffmpeg-minimal" >> $env:GITHUB_ENV
+          echo "C:\ffmpeg-minimal\bin" >> $env:GITHUB_PATH
 
       - name: Build Standalone Windows Binary
         run: cargo build --release --bin nativis --target x86_64-pc-windows-msvc --features video
+
+      - name: Verify LGPL-2.1 FFmpeg & Forbidden Codec Gate (Windows)
+        shell: pwsh
+        env:
+          NATIVIS_STRICT_FFMPEG_GATE: "1"
+        run: |
+          $ErrorActionPreference = "Stop"
+          cargo test --release -p nativis-plugin-video --target x86_64-pc-windows-msvc
+          .\target\x86_64-pc-windows-msvc\release\nativis.exe --verify-ffmpeg
 
       - name: Prepare Single Binary Release Asset
         shell: pwsh
@@ -152,6 +193,10 @@ jobs:
           New-Item -ItemType Directory -Force -Path "target\package-windows" | Out-Null
           Copy-Item "target\x86_64-pc-windows-msvc\release\nativis.exe" "target\package-windows\nativis.exe"
           Copy-Item "$env:FFMPEG_DIR\bin\*.dll" "target\package-windows\"
+          Copy-Item "LICENSE" "target\package-windows\LICENSE"
+          Copy-Item "THIRD_PARTY_NOTICES.md" "target\package-windows\THIRD_PARTY_NOTICES.md"
+          Copy-Item "licenses" "target\package-windows\licenses" -Recurse -Force
+          Copy-Item "assets\samples" "target\package-windows\assets\samples" -Recurse -Force
 
           # Package compressed payload tar.gz
           tar -czf target\payload.tar.gz -C target\package-windows .
@@ -168,7 +213,7 @@ jobs:
 
           # Also package complete standalone zip archive for portable folder usage
           Set-Location "target\package-windows"
-          7z a "..\..\dist\nativis-windows-x86_64.zip" nativis.exe *.dll
+          7z a "..\..\dist\nativis-windows-x86_64.zip" nativis.exe *.dll LICENSE THIRD_PARTY_NOTICES.md licenses assets
           Set-Location "..\.."
 
           # Generate SHA-256 checksums
@@ -206,6 +251,12 @@ jobs:
           name: nativis-windows-x86_64-binary
           path: dist
 
+      - name: Download FFmpeg + dav1d Sources
+        uses: actions/download-artifact@v4
+        with:
+          name: ffmpeg-dav1d-sources
+          path: dist/sources
+
       - name: Publish to GitHub Releases
         uses: softprops/action-gh-release@v2
         with:
@@ -218,6 +269,11 @@ jobs:
             dist/nativis-windows-x86_64.exe.sha256
             dist/nativis-windows-x86_64.zip
             dist/nativis-windows-x86_64.zip.sha256
+            dist/sources/ffmpeg-*-src.tar.gz
+            dist/sources/dav1d-*-src.tar.gz
+            dist/sources/FFMPEG_SOURCES.txt
+            dist/sources/FFMPEG_SOURCES.sha256
+            dist/sources/build-ffmpeg.sh
           generate_release_notes: true
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}

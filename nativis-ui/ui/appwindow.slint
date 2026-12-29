@@ -1,4 +1,4 @@
-import { ScrollView, Button, Slider } from "std-widgets.slint";
+import { ScrollView, Button, Slider, AboutSlint } from "std-widgets.slint";
 export struct WallpaperData { name: string, path: string, media_type: string, thumbnail: image }
 export global State {
     in-out property <float> scale: 1.0;
@@ -100,10 +100,69 @@ export component AppWindow inherits Window {
     callback apply_wallpaper(string);
 
     in-out property <[WallpaperData]> wallpapers;
+    in property <string> app_version: "0.1.0";
+    in-out property <bool> show_about: false;
+    in-out property <string> status_message: "";
+    in-out property <bool> status_is_error: false;
 
     VerticalLayout {
         Rectangle {
             height: 50px;
+            background: #1C1F26;
+
+            HorizontalLayout {
+                padding-left: 16px;
+                padding-right: 16px;
+                spacing: 12px;
+                alignment: space-between;
+
+                HorizontalLayout {
+                    spacing: 8px;
+                    Text {
+                        text: "Nativis";
+                        color: #E8E2D5;
+                        font-size: 16px;
+                        font-weight: 700;
+                        vertical-alignment: center;
+                    }
+                    Text {
+                        text: "v" + root.app_version;
+                        color: #8E95A5;
+                        font-size: 12px;
+                        vertical-alignment: center;
+                    }
+                }
+
+                Button {
+                    text: "About";
+                    clicked => { root.show_about = true; }
+                }
+            }
+        }
+
+        if root.status_message != "" : Rectangle {
+            height: 36px;
+            background: root.status_is_error ? #5C1D24 : #1E3A2F;
+
+            HorizontalLayout {
+                padding-left: 16px;
+                padding-right: 12px;
+                spacing: 8px;
+
+                Text {
+                    text: root.status_message;
+                    color: #F7ECEC;
+                    font-size: 12px;
+                    vertical-alignment: center;
+                    overflow: elide;
+                    horizontal-stretch: 1;
+                }
+
+                Button {
+                    text: "Dismiss";
+                    clicked => { root.status_message = ""; }
+                }
+            }
         }
 
         HorizontalLayout {
@@ -160,6 +219,58 @@ export component AppWindow inherits Window {
             Rectangle {
                 horizontal-stretch: 1;
                 min-width: 120px;
+            }
+        }
+    }
+
+    if root.show_about : Rectangle {
+        width: 100%;
+        height: 100%;
+        background: #000000aa;
+
+        TouchArea {
+            clicked => { root.show_about = false; }
+        }
+
+        Rectangle {
+            width: 460px;
+            height: 400px;
+            x: (parent.width - self.width) / 2;
+            y: (parent.height - self.height) / 2;
+            background: #1F232C;
+            border-radius: 12px;
+            border-width: 1px;
+            border-color: #ffffff22;
+
+            TouchArea {}
+
+            VerticalLayout {
+                padding: 20px;
+                spacing: 12px;
+
+                HorizontalLayout {
+                    alignment: space-between;
+                    Text {
+                        text: "About Nativis v" + root.app_version;
+                        color: #E8E2D5;
+                        font-size: 16px;
+                        font-weight: 700;
+                        vertical-alignment: center;
+                    }
+                    Button {
+                        text: "Close";
+                        clicked => { root.show_about = false; }
+                    }
+                }
+
+                AboutSlint { }
+
+                Text {
+                    text: "Nativis is licensed under the Apache License, Version 2.0 (LICENSE).\nGUI built with Slint under the Slint Royalty-free Desktop, Mobile, and Web Applications License v2.0 (desktop/mobile/web only; embedded systems excluded).\nIncludes FFmpeg (LGPL-2.1-or-later), dav1d (BSD-2-Clause), and KDE QML plugins using Qt (LGPL-3.0-only). Run `nativis --notices` or see THIRD_PARTY_NOTICES.md.";
+                    color: #C7CCD6;
+                    font-size: 11px;
+                    wrap: word-wrap;
+                }
             }
         }
     }

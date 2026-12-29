@@ -65,8 +65,86 @@ fn build_plugin_manager() -> PluginManager {
     plugin_manager
 }
 
+const EMBEDDED_SAMPLE_IMAGE: &[u8] = include_bytes!("../assets/samples/nativis-sample.png");
+const EMBEDDED_SAMPLE_VIDEO: &[u8] = include_bytes!("../assets/samples/nativis-sample.webm");
+
+fn materialize_embedded_sample(filename: &str, bytes: &[u8]) -> Result<std::path::PathBuf> {
+    let sample_dir = UserConfig::config_dir().join("samples");
+    std::fs::create_dir_all(&sample_dir)?;
+    let target = sample_dir.join(filename);
+    let needs_write = match std::fs::metadata(&target) {
+        Ok(meta) => meta.len() != bytes.len() as u64,
+        Err(_) => true,
+    };
+    if needs_write {
+        std::fs::write(&target, bytes)?;
+        info!(
+            "Materialized embedded CC0 sample '{}' to '{}'",
+            filename,
+            target.display()
+        );
+    }
+    Ok(target)
+}
+
+fn resolve_sample_fallback_image() -> Result<std::path::PathBuf> {
+    let mut candidates = vec![std::path::PathBuf::from(
+        "assets/samples/nativis-sample.png",
+    )];
+    if let Ok(exe) = std::env::current_exe() {
+        if let Some(dir) = exe.parent() {
+            candidates.push(dir.join("assets/samples/nativis-sample.png"));
+            candidates.push(dir.join("nativis-sample.png"));
+        }
+    }
+    for cand in candidates {
+        if cand.is_file() {
+            return Ok(cand);
+        }
+    }
+
+    materialize_embedded_sample("nativis-sample.png", EMBEDDED_SAMPLE_IMAGE)
+}
+
+fn resolve_default_sample_media() -> Result<std::path::PathBuf> {
+    let mut candidates = vec![
+        std::path::PathBuf::from("assets/samples/nativis-sample.webm"),
+        std::path::PathBuf::from("nativis-sample.webm"),
+    ];
+    if let Ok(exe) = std::env::current_exe() {
+        if let Some(dir) = exe.parent() {
+            candidates.push(dir.join("assets/samples/nativis-sample.webm"));
+            candidates.push(dir.join("nativis-sample.webm"));
+        }
+    }
+    for cand in candidates {
+        if cand.is_file() {
+            return Ok(cand);
+        }
+    }
+    materialize_embedded_sample("nativis-sample.webm", EMBEDDED_SAMPLE_VIDEO)
+}
+
 fn prepare_ui_wallpapers(plugin_manager: &PluginManager) -> Vec<nativis_core::WallpaperEntry> {
-    let dirs = PluginManager::default_search_dirs();
+    let _ = resolve_sample_fallback_image();
+    let _ = resolve_default_sample_media();
+    let mut dirs = PluginManager::default_search_dirs();
+    for extra in [
+        std::path::PathBuf::from("assets/samples"),
+        UserConfig::config_dir().join("samples"),
+    ] {
+        if extra.is_dir() && !dirs.contains(&extra) {
+            dirs.push(extra);
+        }
+    }
+    if let Ok(exe) = std::env::current_exe() {
+        if let Some(dir) = exe.parent() {
+            let bundled = dir.join("assets/samples");
+            if bundled.is_dir() && !dirs.contains(&bundled) {
+                dirs.push(bundled);
+            }
+        }
+    }
     let dir_refs: Vec<&std::path::Path> = dirs.iter().map(|p| p.as_path()).collect();
     plugin_manager.discover_wallpapers_with_thumbnails(
         &dir_refs,
@@ -75,7 +153,7 @@ fn prepare_ui_wallpapers(plugin_manager: &PluginManager) -> Vec<nativis_core::Wa
     )
 }
 
-fn apply_wallpaper_via_ipc(target_path: &str) {
+fn apply_wallpaper_via_ipc(target_path: &str) -> Result<String, String> {
     info!("UI requested to apply wallpaper: {}", target_path);
     let cmd = IpcCommand::SetWallpaper {
         uri: target_path.to_string(),
@@ -85,27 +163,36 @@ fn apply_wallpaper_via_ipc(target_path: &str) {
     match send_command(&cmd) {
         Ok(IpcResponse::Ok { message }) => {
             info!("Daemon applied wallpaper: {}", message);
+            Ok(message)
         }
         Ok(IpcResponse::Error { message }) => {
             warn!("Daemon reported error applying wallpaper: {}", message);
+            Err(message)
         }
         Ok(other) => {
             info!("Daemon response: {:?}", other);
+            Ok(format!("Daemon response: {:?}", other))
         }
         Err(e) => {
-            warn!(
+            let msg = format!(
                 "Could not reach daemon via IPC ({}). Engine may be offline.",
                 e
             );
+            warn!("{}", msg);
+            Err(msg)
         }
     }
 }
 
 fn launch_ui(default_wallpaper: Option<&str>) -> Result<()> {
     ensure_daemon_running(default_wallpaper)?;
+    let initial_status = match send_command(&IpcCommand::GetStatus) {
+        Ok(IpcResponse::Status(status)) => status.last_error.map(|e| (e, true)),
+        _ => None,
+    };
     let plugin_manager = build_plugin_manager();
     let wallpapers = prepare_ui_wallpapers(&plugin_manager);
-    nativis_ui::run_ui(wallpapers, apply_wallpaper_via_ipc)
+    nativis_ui::run_ui(wallpapers, initial_status, apply_wallpaper_via_ipc)
 }
 
 fn main() -> Result<()> {
@@ -131,6 +218,32 @@ fn main() -> Result<()> {
                     nativis_core::frame_trace::git_commit()
                 );
                 return Ok(());
+            }
+            "--license" | "license" => {
+                use std::io::Write;
+                let _ = std::io::stdout().write_all(include_bytes!("../LICENSE"));
+                return Ok(());
+            }
+            "--notices" | "notices" => {
+                use std::io::Write;
+                let _ = std::io::stdout().write_all(include_bytes!("../THIRD_PARTY_NOTICES.md"));
+                return Ok(());
+            }
+            "--verify-ffmpeg" => {
+                #[cfg(any(not(target_os = "windows"), feature = "video"))]
+                {
+                    let report = nativis_plugin_video::verify_lgpl_minimal_ffmpeg()
+                        .map_err(|e| anyhow::anyhow!("FFmpeg verification gate failed: {}", e))?;
+                    println!("avutil_license:  {}", report.avutil_license);
+                    println!("avcodec_license: {}", report.avcodec_license);
+                    println!("decoders:        {:?}", report.decoders);
+                    println!("parsers:         {:?}", report.parsers);
+                    return Ok(());
+                }
+                #[cfg(not(any(not(target_os = "windows"), feature = "video")))]
+                {
+                    anyhow::bail!("Built without video feature");
+                }
             }
             "status" => {
                 if is_daemon_running() {
@@ -209,6 +322,8 @@ fn main() -> Result<()> {
                 println!("  nativis stop            Stop background daemon");
                 println!("  nativis restart         Restart background daemon");
                 println!("  nativis --version       Show binary version and git commit");
+                println!("  nativis --license       Show Nativis license (Apache-2.0)");
+                println!("  nativis --notices       Show third-party license notices");
                 println!("  nativis --help          Show this help message");
                 return Ok(());
             }
@@ -225,7 +340,16 @@ fn main() -> Result<()> {
                 return run_daemon(Some(initial_wallpaper));
             }
             "--decode-worker" => {
-                let media = args.get(2).map(|s| s.as_str()).unwrap_or("arlenchino.mp4");
+                let default_media;
+                let media = match args.get(2) {
+                    Some(s) => s.as_str(),
+                    None => {
+                        default_media = resolve_default_sample_media()?
+                            .to_string_lossy()
+                            .into_owned();
+                        &default_media
+                    }
+                };
                 return run_decode_worker(media);
             }
             "--ui" | "ui" => {
@@ -313,6 +437,7 @@ fn run_daemon(initial_wallpaper: Option<&str>) -> Result<()> {
 
     let resources = Arc::new(ResourceManager::new());
     let current_wallpaper = Arc::new(RwLock::new(initial_wallpaper.map(|s| s.to_string())));
+    let last_error: Arc<RwLock<Option<String>>> = Arc::new(RwLock::new(None));
     // `is_paused` = explicit user pause (IPC). `platform_paused` = fullscreen/lock/display-off.
     let is_paused = Arc::new(AtomicBool::new(false));
     let platform_paused = Arc::new(AtomicBool::new(false));
@@ -378,39 +503,95 @@ fn run_daemon(initial_wallpaper: Option<&str>) -> Result<()> {
         command_tx.clone(),
         resources.clone(),
         current_wallpaper.clone(),
+        last_error.clone(),
         is_paused.clone(),
         platform_paused.clone(),
     );
 
     // 3. Initial media backend
-    let initial_uri = initial_wallpaper.unwrap_or("arlenchino.mp4");
-    let asset_path = AssetPath::parse(initial_uri)
-        .unwrap_or_else(|_| AssetPath::parse("CuteBunny.jpg").unwrap());
+    let default_sample_path = resolve_default_sample_media()?;
+    let default_sample_str = default_sample_path.to_string_lossy().into_owned();
+    let fallback_path = resolve_sample_fallback_image()?;
+    let fallback_str = fallback_path.to_string_lossy().into_owned();
+
+    let requested_uri = initial_wallpaper
+        .map(|s| s.to_string())
+        .unwrap_or_else(|| default_sample_str.clone());
 
     let plugin_manager = build_plugin_manager();
-
-    let mut backend = plugin_manager
-        .open(&asset_path)
-        .or_else(|| {
-            let fallback = AssetPath::parse("CuteBunny.jpg").ok()?;
-            plugin_manager.open(&fallback)
-        })
-        .ok_or_else(|| anyhow::anyhow!("No plugin found for initial wallpaper: {}", initial_uri))?;
-
     let clock = MediaClock::new();
-    if let Err(e) = backend.open(&asset_path, &clock, &resources) {
-        warn!(
-            "Failed to open initial wallpaper '{}': {}. Falling back to default static image.",
-            initial_uri, e
-        );
-        let fallback = AssetPath::parse("CuteBunny.jpg")?;
-        let mut fallback_backend = plugin_manager
-            .open(&fallback)
-            .ok_or_else(|| anyhow::anyhow!("No plugin found for fallback image"))?;
-        fallback_backend.open(&fallback, &clock, &resources)?;
-        backend = fallback_backend;
-        *current_wallpaper.write() = Some("CuteBunny.jpg".to_string());
+
+    // If the configured path is a missing file, log the reason and resolve fallback cleanly.
+    let mut active_uri = requested_uri.clone();
+    let mut active_asset_path = match AssetPath::parse(&requested_uri) {
+        Ok(p) => p,
+        Err(e) => {
+            let msg = format!(
+                "Invalid initial wallpaper URI '{}': {}. Falling back to built-in sample image '{}'.",
+                requested_uri, e, fallback_str
+            );
+            warn!("{}", msg);
+            *last_error.write() = Some(msg);
+            active_uri = fallback_str.clone();
+            AssetPath::parse(&fallback_str)?
+        }
+    };
+
+    if !std::path::Path::new(active_asset_path.path()).exists() {
+        if requested_uri == "assets/samples/nativis-sample.webm"
+            || requested_uri == "assets/samples/nativis-sample.png"
+        {
+            info!(
+                "Default sample '{}' not found in working directory; using '{}'",
+                requested_uri, default_sample_str
+            );
+            active_uri = default_sample_str.clone();
+            active_asset_path = AssetPath::parse(&default_sample_str)?;
+        } else {
+            let msg = format!(
+                "Configured wallpaper '{}' does not exist; falling back to built-in sample image '{}'.",
+                requested_uri, fallback_str
+            );
+            warn!("{}", msg);
+            *last_error.write() = Some(msg);
+            active_uri = fallback_str.clone();
+            active_asset_path = AssetPath::parse(&fallback_str)?;
+        }
     }
+
+    let mut backend = match plugin_manager.open(&active_asset_path) {
+        Some(b) => b,
+        None => {
+            let msg = format!(
+                "No media plugin supports initial wallpaper '{}'; falling back to built-in sample image '{}'.",
+                active_uri, fallback_str
+            );
+            warn!("{}", msg);
+            *last_error.write() = Some(msg);
+            active_uri = fallback_str.clone();
+            active_asset_path = AssetPath::parse(&fallback_str)?;
+            plugin_manager.open(&active_asset_path).ok_or_else(|| {
+                anyhow::anyhow!("No plugin found for fallback image: {}", fallback_str)
+            })?
+        }
+    };
+
+    if let Err(e) = backend.open(&active_asset_path, &clock, &resources) {
+        let msg = format!(
+            "Failed to open initial wallpaper '{}': {}. Falling back to built-in sample image '{}'.",
+            active_uri, e, fallback_str
+        );
+        warn!("{}", msg);
+        *last_error.write() = Some(msg);
+        active_uri = fallback_str.clone();
+        active_asset_path = AssetPath::parse(&fallback_str)?;
+        let mut fallback_backend = plugin_manager
+            .open(&active_asset_path)
+            .ok_or_else(|| anyhow::anyhow!("No plugin found for fallback image"))?;
+        fallback_backend.open(&active_asset_path, &clock, &resources)?;
+        backend = fallback_backend;
+    }
+    *current_wallpaper.write() = Some(active_uri);
 
     info!("Starting runtime conductor loop with IPC command channel...");
     let config = RuntimeConfig { target_fps: 60 };
@@ -425,7 +606,7 @@ fn run_daemon(initial_wallpaper: Option<&str>) -> Result<()> {
         command_rx,
         runtime_resources,
         clock,
-        Some(asset_path),
+        Some(active_asset_path),
     )?;
 
     nativis_core::frame_trace::flush_and_shutdown();
@@ -437,6 +618,7 @@ fn start_ipc_server(
     command_tx: Sender<RuntimeCommand>,
     resources: Arc<ResourceManager>,
     current_wallpaper: Arc<RwLock<Option<String>>>,
+    last_error: Arc<RwLock<Option<String>>>,
     is_paused: Arc<AtomicBool>,
     platform_paused: Arc<AtomicBool>,
 ) -> std::thread::JoinHandle<()> {
@@ -459,6 +641,7 @@ fn start_ipc_server(
             let cmd_tx = command_tx.clone();
             let res = resources.clone();
             let cur_wp = current_wallpaper.clone();
+            let err_state = last_error.clone();
             let paused = is_paused.clone();
             let plat = platform_paused.clone();
 
@@ -468,7 +651,9 @@ fn start_ipc_server(
                 let mut line = String::new();
                 if reader.read_line(&mut line).is_ok() {
                     if let Ok(cmd) = serde_json::from_str::<IpcCommand>(&line) {
-                        let resp = handle_ipc_command(cmd, &cmd_tx, &res, &cur_wp, &paused, &plat);
+                        let resp = handle_ipc_command(
+                            cmd, &cmd_tx, &res, &cur_wp, &err_state, &paused, &plat,
+                        );
                         if let Ok(resp_json) = serde_json::to_string(&resp) {
                             let _ = stream.write_all(resp_json.as_bytes());
                             let _ = stream.write_all(b"\n");
@@ -486,6 +671,7 @@ fn start_ipc_server(
     command_tx: Sender<RuntimeCommand>,
     resources: Arc<ResourceManager>,
     current_wallpaper: Arc<RwLock<Option<String>>>,
+    last_error: Arc<RwLock<Option<String>>>,
     is_paused: Arc<AtomicBool>,
     platform_paused: Arc<AtomicBool>,
 ) -> std::thread::JoinHandle<()> {
@@ -543,6 +729,7 @@ fn start_ipc_server(
             let cmd_tx = command_tx.clone();
             let res = resources.clone();
             let cur_wp = current_wallpaper.clone();
+            let err_state = last_error.clone();
             let paused = is_paused.clone();
             let plat = platform_paused.clone();
 
@@ -555,7 +742,9 @@ fn start_ipc_server(
                 let mut line = String::new();
                 if reader.read_line(&mut line).is_ok() {
                     if let Ok(cmd) = serde_json::from_str::<IpcCommand>(&line) {
-                        let resp = handle_ipc_command(cmd, &cmd_tx, &res, &cur_wp, &paused, &plat);
+                        let resp = handle_ipc_command(
+                            cmd, &cmd_tx, &res, &cur_wp, &err_state, &paused, &plat,
+                        );
                         if let Ok(resp_json) = serde_json::to_string(&resp) {
                             let _ = stream.write_all(resp_json.as_bytes());
                             let _ = stream.write_all(b"\n");
@@ -573,6 +762,7 @@ fn start_ipc_server(
     _command_tx: Sender<RuntimeCommand>,
     _resources: Arc<ResourceManager>,
     _current_wallpaper: Arc<RwLock<Option<String>>>,
+    _last_error: Arc<RwLock<Option<String>>>,
     _is_paused: Arc<AtomicBool>,
     _platform_paused: Arc<AtomicBool>,
 ) -> std::thread::JoinHandle<()> {
@@ -584,6 +774,7 @@ fn handle_ipc_command(
     command_tx: &Sender<RuntimeCommand>,
     _resources: &ResourceManager,
     current_wallpaper: &RwLock<Option<String>>,
+    last_error: &RwLock<Option<String>>,
     is_paused: &AtomicBool,
     platform_paused: &AtomicBool,
 ) -> IpcResponse {
@@ -648,6 +839,7 @@ fn handle_ipc_command(
             match reply_rx.recv_timeout(std::time::Duration::from_secs(5)) {
                 Ok(Ok(())) => {
                     *current_wallpaper.write() = Some(uri.clone());
+                    *last_error.write() = None;
 
                     // Persist wallpaper choice and scaling mode in user config ONLY on verified success (C3)
                     let mut cfg = UserConfig::load();
@@ -665,12 +857,17 @@ fn handle_ipc_command(
                         message: format!("Wallpaper set to {} on {}", uri, target_desc),
                     }
                 }
-                Ok(Err(err)) => IpcResponse::Error {
-                    message: format!("Failed to open wallpaper: {}", err),
-                },
-                Err(_) => IpcResponse::Error {
-                    message: "Timed out waiting for wallpaper backend to initialize".into(),
-                },
+                Ok(Err(err)) => {
+                    let msg = format!("Failed to open wallpaper: {}", err);
+                    warn!("{}", msg);
+                    *last_error.write() = Some(msg.clone());
+                    IpcResponse::Error { message: msg }
+                }
+                Err(_) => {
+                    let msg = "Timed out waiting for wallpaper backend to initialize".to_string();
+                    *last_error.write() = Some(msg.clone());
+                    IpcResponse::Error { message: msg }
+                }
             }
         }
 
@@ -718,6 +915,7 @@ fn handle_ipc_command(
         }
         IpcCommand::GetStatus => {
             let wp = current_wallpaper.read().clone();
+            let err = last_error.read().clone();
             let env = detect_environment();
             let cfg = UserConfig::load();
             IpcResponse::Status(EngineStatus {
@@ -730,6 +928,7 @@ fn handle_ipc_command(
                 volume: cfg.volume,
                 active_sink: env.active_sink_name,
                 platform: env.desktop_environment,
+                last_error: err,
             })
         }
         IpcCommand::GetConfig => IpcResponse::Config(UserConfig::load()),

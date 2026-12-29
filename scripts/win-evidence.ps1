@@ -689,7 +689,7 @@ foreach ($dll in (Get-ChildItem -LiteralPath $exeDir -Filter "*.dll" -ErrorActio
 }
 
 # Do NOT execute nativis here: it has no --version flag, so `nativis --version` is treated as a
-# wallpaper path (starts/blocks as a daemon that falls back to CuteBunny.jpg, or sends SetWallpaper
+# wallpaper path (starts/blocks as a daemon that falls back to nativis-sample.png, or sends SetWallpaper
 # "--version" to a running daemon, and overwrites active_wallpaper in config.json).
 $exeVer = ""
 try { $exeVer = [string](Get-Item -LiteralPath $NativisExe).VersionInfo.FileVersion } catch {}

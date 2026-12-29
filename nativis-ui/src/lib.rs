@@ -23,18 +23,40 @@ fn to_slint_wallpaper(entry: WallpaperEntry) -> WallpaperData {
     }
 }
 
-pub fn run_ui<F>(wallpapers: Vec<WallpaperEntry>, on_apply_wallpaper: F) -> Result<()>
+pub fn run_ui<F>(
+    wallpapers: Vec<WallpaperEntry>,
+    initial_status: Option<(String, bool)>,
+    on_apply_wallpaper: F,
+) -> Result<()>
 where
-    F: Fn(&str) + Send + Sync + 'static,
+    F: Fn(&str) -> std::result::Result<String, String> + Send + Sync + 'static,
 {
     info!("Starting Nativis UI...");
 
     let app = AppWindow::new().context("failed to create UI window")?;
+    app.set_app_version(env!("CARGO_PKG_VERSION").into());
+    if let Some((msg, is_error)) = initial_status {
+        app.set_status_message(msg.into());
+        app.set_status_is_error(is_error);
+    }
     let models: Vec<WallpaperData> = wallpapers.into_iter().map(to_slint_wallpaper).collect();
     app.set_wallpapers(ModelRc::new(VecModel::from(models)));
 
+    let app_weak = app.as_weak();
     app.on_apply_wallpaper(move |target_path| {
-        on_apply_wallpaper(target_path.as_str());
+        let outcome = on_apply_wallpaper(target_path.as_str());
+        if let Some(ui) = app_weak.upgrade() {
+            match outcome {
+                Ok(msg) => {
+                    ui.set_status_message(msg.into());
+                    ui.set_status_is_error(false);
+                }
+                Err(err) => {
+                    ui.set_status_message(err.into());
+                    ui.set_status_is_error(true);
+                }
+            }
+        }
     });
 
     app.run()

@@ -10,6 +10,7 @@
         "Description": "GPU-accelerated live wallpaper engine for KDE Plasma 6",
         "Icon": "preferences-desktop-wallpaper",
         "Id": "com.nativis.wallpaper",
+        "License": "Apache-2.0",
         "Name": "Nativis Live Wallpaper",
         "Version": "2.0"
     },

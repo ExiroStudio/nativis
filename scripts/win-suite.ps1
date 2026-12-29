@@ -1662,7 +1662,7 @@ function Invoke-Preflight {
     if ([string]::IsNullOrWhiteSpace($ExePath)) {
         & $addCheck "NativisExe" $(if (Get-SimFlag) { "PASS" } else { "FAIL" }) "Missing -NativisExe path"
     } elseif (Get-SimFlag) {
-        & $addCheck "NativisExe:LaunchTest" "PASS" "Simulated 5s CuteBunny launch & trace check OK"
+        & $addCheck "NativisExe:LaunchTest" "PASS" "Simulated 5s sample image launch & trace check OK"
     } elseif (-not (Test-Path -LiteralPath $ExePath)) {
         & $addCheck "NativisExe" "FAIL" ("Executable not found: " + $ExePath)
     } else {
@@ -1682,7 +1682,7 @@ function Invoke-Preflight {
             $safePfClips = @($ClipEntries | Where-Object { $null -ne $_ })
             $testMedia = if (-not [string]::IsNullOrWhiteSpace($ImagePath) -and (Test-Path -LiteralPath $ImagePath)) { (Resolve-Path -LiteralPath $ImagePath).Path } elseif ($safePfClips.Count -gt 0) { $safePfClips[0].path } else { "" }
             if ([string]::IsNullOrWhiteSpace($testMedia)) {
-                & $addCheck "NativisExe:LaunchTest" "WARN" "No CuteBunny.jpg or test clip found for 5s smoke launch"
+                & $addCheck "NativisExe:LaunchTest" "WARN" "No nativis-sample.png or test clip found for 5s smoke launch"
             } else {
                 $tmpDir = Join-Path ([System.IO.Path]::GetTempPath()) ("nativis-preflight-" + $PID)
                 New-Item -ItemType Directory -Force -Path $tmpDir | Out-Null
@@ -2495,10 +2495,10 @@ function Invoke-SuiteRun {
 
 # --- Entrypoint: -SelfTest / -PreflightOnly / -DryRun / Suite Run ---
 $NativisExe = Resolve-NativisBinary $NativisExe
-if ([string]::IsNullOrWhiteSpace($StaticImage) -and (Test-Path -LiteralPath ".\CuteBunny.jpg")) {
-    $StaticImage = (Resolve-Path -LiteralPath ".\CuteBunny.jpg").Path
+if ([string]::IsNullOrWhiteSpace($StaticImage) -and (Test-Path -LiteralPath ".\assets\samples\nativis-sample.png")) {
+    $StaticImage = (Resolve-Path -LiteralPath ".\assets\samples\nativis-sample.png").Path
 } elseif ([string]::IsNullOrWhiteSpace($StaticImage) -and (Get-SimFlag)) {
-    $StaticImage = "C:\sim\CuteBunny.jpg"
+    $StaticImage = "C:\sim\nativis-sample.png"
 }
 $ClipList = Load-SuiteClips $Clips $ClipsDir
 
@@ -2510,7 +2510,7 @@ if ($SelfTest.IsPresent) {
     if ($qTest -ne '"C:\Program Files\Nativis Test\clip 1.mp4"') { throw ("Space quoting failed: " + $qTest) }
 
     foreach ($prof in @("quick", "standard", "full")) {
-        $p = Build-SuitePlan $prof $ClipList "C:\sim\CuteBunny.jpg" @() 0 10 45 10 20 $PoolSizes $TargetResolutions $Seed $false $true $false $false
+        $p = Build-SuitePlan $prof $ClipList "C:\sim\nativis-sample.png" @() 0 10 45 10 20 $PoolSizes $TargetResolutions $Seed $false $true $false $false
         if ($p.Count -lt 3) { throw ("Profile " + $prof + " returned too few runs: " + $p.Count) }
         $secSum = 0
         foreach ($x in $p) { $secSum += [int]$x.total_est_sec }

@@ -134,7 +134,7 @@ if [ "$SRC_EXPLICIT" -eq 1 ]; then
     if ! can_decode_file "$SRC"; then
         SRC_DIR="$(dirname "$SRC")"
         FALLBACK_SRC=""
-        for cand in "${SRC_DIR}/ronova.mp4" "${SRC_DIR}/arlenchino.mp4"; do
+        for cand in "${SRC_DIR}/ronova.mp4" "${SRC_DIR}/nativis-sample.webm" "assets/samples/nativis-sample.webm"; do
             if [ -f "$cand" ] && [ "$cand" != "$SRC" ] && can_decode_file "$cand"; then
                 FALLBACK_SRC="$cand"
                 break
@@ -169,7 +169,7 @@ else
             echo "WARN: video4k.mp4 cannot be decoded by $FFMPEG_BIN (e.g., stripped distro build lacks HEVC decoder); checking fallback 4K sources..." >&2
             SOURCE_NOTE="video4k.mp4 undecodable by host ffmpeg; used real 4K fallback"
         fi
-        for cand in ronova.mp4 arlenchino.mp4; do
+        for cand in ronova.mp4 assets/samples/nativis-sample.webm; do
             if [ -f "$cand" ] && can_decode_file "$(readlink -f "$cand")"; then
                 SRC="$(readlink -f "$cand")"
                 echo "WARN: selected fallback source clip: $SRC" >&2

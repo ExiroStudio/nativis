@@ -26,7 +26,7 @@ pub struct UserConfig {
 impl Default for UserConfig {
     fn default() -> Self {
         Self {
-            active_wallpaper: "arlenchino.mp4".to_string(),
+            active_wallpaper: "assets/samples/nativis-sample.webm".to_string(),
             playback_speed: 1.0,
             volume: 0.0,
             scaling: "fill".to_string(),
@@ -74,6 +74,12 @@ impl UserConfig {
         if path.exists() {
             if let Ok(content) = std::fs::read_to_string(&path) {
                 if let Ok(cfg) = serde_json::from_str::<UserConfig>(&content) {
+                    if !Path::new(&cfg.active_wallpaper).exists() {
+                        warn!(
+                            "Configured wallpaper '{}' from {:?} does not exist; engine will fall back to built-in sample asset.",
+                            cfg.active_wallpaper, path
+                        );
+                    }
                     return cfg;
                 } else {
                     warn!("Failed to parse config at {:?}, using defaults", path);
@@ -84,17 +90,13 @@ impl UserConfig {
         // Default configuration
         let mut cfg = Self::default();
 
-        // If default wallpaper doesn't exist, search for any known media in current directory
+        // If default wallpaper doesn't exist in cwd, check shipped sample locations
         if !Path::new(&cfg.active_wallpaper).exists() {
             let candidates = [
-                "arlenchino.mp4",
-                "CuteBunny.jpg",
-                "arona.mp4",
-                "remielle.mp4",
-                "WallpaperSunna.jpg",
-                "1080.mp4",
-                "video.mp4",
-                "video4k.mp4",
+                "assets/samples/nativis-sample.webm",
+                "assets/samples/nativis-sample.png",
+                "nativis-sample.webm",
+                "nativis-sample.png",
             ];
             for candidate in candidates {
                 if Path::new(candidate).exists() {

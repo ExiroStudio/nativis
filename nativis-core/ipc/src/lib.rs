@@ -71,6 +71,8 @@ pub struct EngineStatus {
     pub volume: f32,
     pub active_sink: String,
     pub platform: String,
+    #[serde(default)]
+    pub last_error: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

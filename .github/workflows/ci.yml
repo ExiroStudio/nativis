@@ -38,9 +38,7 @@ jobs:
             libavformat-dev \
             libavutil-dev \
             libswscale-dev \
-            libavfilter-dev \
-            libavdevice-dev \
-            libswresample-dev
+            libavfilter-dev
 
       - name: cargo fmt --check
         run: cargo fmt --all -- --check
@@ -67,15 +65,19 @@ jobs:
 
       - name: Install System Dependencies
         run: |
-          sudo add-apt-repository -y universe || true
+          export DEBIAN_FRONTEND=noninteractive
           sudo apt-get update
           sudo apt-get install -y \
             build-essential \
             cmake \
+            meson \
+            ninja-build \
             pkg-config \
             nasm \
             clang \
             libclang-dev \
+            libva-dev \
+            libdrm-dev \
             libgl1-mesa-dev \
             libegl1-mesa-dev \
             libfontconfig1-dev \
@@ -85,15 +87,31 @@ jobs:
             libavformat-dev \
             libavutil-dev \
             libswscale-dev \
-            libavfilter-dev \
-            libavdevice-dev \
-            libswresample-dev
+            libavfilter-dev
 
-      - name: Cargo Check Workspace
+      - name: Cargo Check Workspace (System FFmpeg)
         run: cargo check --workspace
 
-      - name: Cargo Test Workspace
+      - name: Cargo Test Workspace (System FFmpeg)
         run: cargo test --workspace
+
+      - name: Cache Minimal LGPL-2.1 FFmpeg + dav1d (Linux)
+        id: cache-ffmpeg-linux
+        uses: actions/cache@v4
+        with:
+          path: target/ffmpeg-install-linux
+          key: linux-ffmpeg-minimal-${{ hashFiles('scripts/build-ffmpeg.sh') }}
+
+      - name: Build Minimal LGPL-2.1 FFmpeg + dav1d (Linux)
+        if: steps.cache-ffmpeg-linux.outputs.cache-hit != 'true'
+        run: bash scripts/build-ffmpeg.sh --target linux --prefix "$PWD/target/ffmpeg-install-linux"
+
+      - name: Verify Bundled Static LGPL-2.1 FFmpeg Gate (Linux)
+        env:
+          PKG_CONFIG_PATH: ${{ github.workspace }}/target/ffmpeg-install-linux/lib/pkgconfig
+        run: |
+          cargo test -p nativis-plugin-video --features bundle-ffmpeg,vaapi
+          cargo run --bin nativis --features nativis-plugin-video/bundle-ffmpeg,nativis-plugin-video/vaapi -- --verify-ffmpeg
 
   check-windows:
     name: Check & Test (Windows MSVC)
@@ -112,51 +130,56 @@ jobs:
         with:
           key: ${{ runner.os }}-cargo-ci
 
-      - name: Cache FFmpeg Development Libraries (Windows MSVC)
+      - name: Setup MSVC Environment
+        uses: ilammy/msvc-dev-cmd@v1
+
+      - name: Setup MSYS2 (MinGW64 Build Toolchain for FFmpeg + dav1d)
+        uses: msys2/setup-msys2@v2
+        with:
+          msystem: MINGW64
+          update: false
+          install: >-
+            git
+            mingw-w64-x86_64-gcc
+            mingw-w64-x86_64-meson
+            mingw-w64-x86_64-ninja
+            mingw-w64-x86_64-nasm
+            mingw-w64-x86_64-pkgconf
+            make
+            diffutils
+
+      - name: Cache Minimal LGPL-2.1 FFmpeg + dav1d (Windows)
+        id: cache-ffmpeg-win
         uses: actions/cache@v4
         with:
-          path: C:\ffmpeg
-          key: win-ffmpeg-autobuild-2026-12-15-12-47-171a3a20
+          path: C:\ffmpeg-minimal
+          key: win-ffmpeg-minimal-${{ hashFiles('scripts/build-ffmpeg.sh') }}
 
-      - name: Install FFmpeg Development Libraries (Windows MSVC)
+      - name: Build Minimal LGPL-2.1 FFmpeg + dav1d (Windows)
+        if: steps.cache-ffmpeg-win.outputs.cache-hit != 'true'
+        shell: msys2 {0}
+        run: bash scripts/build-ffmpeg.sh --target windows --prefix /c/ffmpeg-minimal
+
+      - name: Configure FFmpeg Environment (Windows)
         shell: pwsh
         run: |
           $ErrorActionPreference = "Stop"
-          # Pinned to a specific autobuild tag to prevent supply-chain drift.
-          # To update: pick a new tag from https://github.com/FFmpeg-Builds/FFmpeg-Builds/releases
-          # and update both the URL and the expected SHA-256 below.
-          $tag = "autobuild-2026-12-15-12-47"
-          $filename = "ffmpeg-n9.1-36-g6a99270c64-win64-gpl-shared-9.1.zip"
-          $url = "https://github.com/FFmpeg-Builds/FFmpeg-Builds/releases/download/$tag/$filename"
-          # SHA-256 of the pinned zip from upstream checksums.sha256
-          $expectedSha = "171A3A20C782DCB47131BD6C3B09398BAE2CA4BBED8BC8A68BAB425EA197869C"
-          if (-not (Test-Path "C:\ffmpeg") -or $null -eq (Get-ChildItem -Path "C:\ffmpeg" -Directory -ErrorAction SilentlyContinue | Select-Object -First 1)) {
-              Write-Host "Downloading FFmpeg $tag from $url..."
-              Invoke-WebRequest -Uri $url -OutFile "ffmpeg.zip"
-              $actualSha = (Get-FileHash "ffmpeg.zip" -Algorithm SHA256).Hash
-              if ($actualSha -ne $expectedSha) {
-                  Write-Error "FFmpeg zip SHA-256 mismatch: expected $expectedSha got $actualSha"
-                  exit 1
-              }
-              Expand-Archive -Path "ffmpeg.zip" -DestinationPath "C:\ffmpeg"
-          } else {
-              Write-Host "Using cached FFmpeg installation in C:\ffmpeg"
+          Get-ChildItem "C:\ffmpeg-minimal\lib\*.def" -ErrorAction SilentlyContinue | ForEach-Object {
+            $base = ($_.BaseName -replace '-\d+$', '')
+            $libOut = "C:\ffmpeg-minimal\lib\$base.lib"
+            if (-not (Test-Path $libOut)) {
+              lib.exe /NOLOGO /MACHINE:X64 "/DEF:$($_.FullName)" "/OUT:$libOut"
+            }
           }
-          $extractedDir = Get-ChildItem -Path "C:\ffmpeg" -Directory | Select-Object -First 1 -ExpandProperty FullName
-          Write-Host "Setting FFMPEG_DIR=$extractedDir"
-
-          # Remove hwcontext_cuda.h to prevent bindgen failure with un-stubbed CUarray in FFmpeg master
-          $cudaH = Join-Path $extractedDir "include\libavutil\hwcontext_cuda.h"
-          if (Test-Path $cudaH) {
-              Write-Host "Removing $cudaH to avoid CUDA SDK dependency in bindgen..."
-              Remove-Item $cudaH -Force
-          }
-
-          echo "FFMPEG_DIR=$extractedDir" >> $env:GITHUB_ENV
-          echo "$extractedDir\bin" >> $env:GITHUB_PATH
+          echo "FFMPEG_DIR=C:\ffmpeg-minimal" >> $env:GITHUB_ENV
+          echo "C:\ffmpeg-minimal\bin" >> $env:GITHUB_PATH
 
       - name: Cargo Check Windows Binary
         run: cargo check --bin nativis --target x86_64-pc-windows-msvc --features video
 
-      - name: Cargo Test Windows Platform & Core
-        run: cargo test -p nativis-platform-windows -p nativis-ipc -p nativis-core -p nativis-bootstrapper --target x86_64-pc-windows-msvc
+      - name: Cargo Test Windows Platform, Core & FFmpeg Gate
+        env:
+          NATIVIS_STRICT_FFMPEG_GATE: "1"
+        run: |
+          cargo test -p nativis-platform-windows -p nativis-ipc -p nativis-core -p nativis-bootstrapper -p nativis-plugin-video --target x86_64-pc-windows-msvc
+          cargo run --bin nativis --target x86_64-pc-windows-msvc --features video -- --verify-ffmpeg
