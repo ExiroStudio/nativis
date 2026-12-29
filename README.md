@@ -20,10 +20,10 @@
 
 - **Native Desktop Integration**: Integrates with KDE Plasma 5/6 (`kwin_x11` / `kwin_wayland`), Wayland `zwlr_layer_shell_v1` compositors, and Windows `WorkerW` / `Progman` desktop layers.
 - **User-Space Installation**: Runs and installs in user-space (`$HOME/.local/share/...` on Linux, `%LOCALAPPDATA%\Nativis\` on Windows) without requiring administrator or `sudo` privileges.
-- **Shared-Memory & Native Present Pipeline**: Delivers planar NV12/RGBA frames over POSIX Shared Memory (`SHM`) on Linux and Direct3D 11 on Windows, sustaining smooth **4K 30fps** playback (measured ~30.1 fps on Linux VAAPI `i915` and Windows D3D11VA RTX 4050; 60 fps playback on Windows currently caps near ~31.6 fps due to present-loop pacing).
-- **Hardware Decode with CPU Baseline**: Uses VAAPI on Linux (`vp8_vaapi`, `vp9_vaapi`, `av1_vaapi` + GPU `scale_vaapi`) and D3D11VA on Windows with automatic CPU software decode fallback (`libvpx`/`libdav1d` + `swscale`).
+- **Shared-Memory & Native Present Pipeline**: Delivers planar NV12/RGBA frames over POSIX Shared Memory (`SHM`) on Linux and Direct3D 11 on Windows.
+- **Hardware Decode with CPU Baseline**: Uses VAAPI on Linux (`vp8_vaapi`, `vp9_vaapi`, `av1_vaapi` + GPU `scale_vaapi`) and D3D11VA on Windows with automatic CPU software decode fallback (`libvpx`/`libdav1d` + `swscale`). Note that Linux release binaries dynamically load system `libva` (`libva.so.2`) and `libva-drm` (`libva-drm.so.2`) at runtime, plus an appropriate VA-API GPU driver (`iHD`/`radeonsi`/etc.) for hardware acceleration.
 - **Desktop UI & CLI**: Manage wallpapers and status through the Slint desktop UI (including an About dialog) or scriptable CLI commands (`--no-gui`, `status`, `pause`, `resume`, `stop`, `restart`, `--license`, `--notices`).
-- **Built-In CC0 Sample Assets**: Ships with self-generated `CC0-1.0` sample assets ([`assets/samples/`](assets/samples/)) and an embedded static fallback image so standalone binaries start cleanly from any directory.
+- **Built-In CC0 Sample Assets**: Ships with self-generated `CC0-1.0` sample assets ([`assets/samples/`](assets/samples/)) and embedded sample media (`nativis-sample.png` and `nativis-sample.webm`) so standalone binaries start cleanly from any directory.
 
 ---
 
@@ -52,7 +52,7 @@ Official release binaries bundle our own minimal `LGPL-2.1-or-later` build of FF
 
 | Build | VP8/VP9/AV1 | H.264/HEVC | Hardware decode |
 |---|---|---|---|
-| **Release binaries** | bundled | not included | Linux: VAAPI (`vp8_vaapi`, `vp9_vaapi`, `av1_vaapi`, `scale_vaapi`) proven on `/dev/dri/renderD*` with `libdav1d` CPU fallback. Windows: D3D11VA (`vp9_d3d11va`/`d3d11va2`, `av1_d3d11va`/`d3d11va2`) configured in build script (unverified locally in this Linux environment) |
+| **Release binaries** | bundled | not included | Linux: VAAPI (`vp8_vaapi`, `vp9_vaapi`, `av1_vaapi`, `scale_vaapi`) proven on `/dev/dri/renderD*` with `libdav1d` CPU fallback (requires runtime `libva`/`libva-drm`). Windows: D3D11VA (`vp9_d3d11va`/`d3d11va2`, `av1_d3d11va`/`d3d11va2`) configured in build script (unverified locally in this Linux environment) |
 | **Built from source with system FFmpeg** | depends on system | depends on system | depends on system |
 
 ### Containers & Image Formats

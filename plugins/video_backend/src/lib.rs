@@ -102,6 +102,17 @@ pub fn ffmpeg_build_audit() -> FfmpegAuditReport {
         }
     }
 
+    let mut desc_names: std::collections::HashMap<i32, String> = std::collections::HashMap::new();
+    let mut desc = unsafe { ffi::avcodec_descriptor_next(std::ptr::null()) };
+    while !desc.is_null() {
+        let id = unsafe { (*desc).id as i32 };
+        let name = cstr_to_string(unsafe { (*desc).name });
+        if !name.is_empty() {
+            desc_names.insert(id, name);
+        }
+        desc = unsafe { ffi::avcodec_descriptor_next(desc) };
+    }
+
     let mut parsers = Vec::new();
     let mut parser_opaque: *mut std::ffi::c_void = std::ptr::null_mut();
     loop {
@@ -110,10 +121,14 @@ pub fn ffmpeg_build_audit() -> FfmpegAuditReport {
             break;
         }
         for &cid in unsafe { &(*parser).codec_ids } {
-            if cid != ffi::AVCodecID::AV_CODEC_ID_NONE {
-                let cname = cstr_to_string(unsafe { ffi::avcodec_get_name(cid) });
-                if !cname.is_empty() && !parsers.contains(&cname) {
-                    parsers.push(cname);
+            // FFmpeg <= 8 defines codec_ids as int[7] while FFmpeg 9+ uses enum AVCodecID[7].
+            #[allow(clippy::unnecessary_cast)]
+            let cid_i32 = cid as i32;
+            if cid_i32 != 0 {
+                if let Some(cname) = desc_names.get(&cid_i32) {
+                    if !parsers.contains(cname) {
+                        parsers.push(cname.clone());
+                    }
                 }
             }
         }
@@ -1161,6 +1176,7 @@ fn configure_hardware_decoder(
 pub struct VideoBackend {
     rx: Option<Receiver<DecodedFrame>>,
     stop_signal: Option<Arc<AtomicBool>>,
+    decoder_handle: Option<std::thread::JoinHandle<()>>,
     /// ResourceManager clone — used to register/free PlanarBuffers each tick.
     /// ResourceManager is Arc-backed so clone is cheap.
     resources: Option<ResourceManager>,
@@ -1190,6 +1206,7 @@ impl VideoBackend {
         Self {
             rx: None,
             stop_signal: None,
+            decoder_handle: None,
             resources: None,
             last_handle: None,
             pending: None,
@@ -1204,6 +1221,12 @@ impl VideoBackend {
             window_start: Instant::now(),
             counters: None,
         }
+    }
+}
+
+impl Drop for VideoBackend {
+    fn drop(&mut self) {
+        self.close();
     }
 }
 
@@ -1301,10 +1324,11 @@ impl MediaBackend for VideoBackend {
         nativis_core::frame_trace::init_from_env();
 
         let res_clone = resources.clone();
-        std::thread::Builder::new()
+        let handle = std::thread::Builder::new()
             .name(format!("nativis-decode:{}", path_str))
             .spawn(move || decoder_thread(&path_str, tx, stop, res_clone, counters))
             .map_err(|e| MediaError::Open(format!("Failed to spawn decoder thread: {}", e)))?;
+        self.decoder_handle = Some(handle);
 
         if let Some(age) = resources.display_bounds_age() {
             info!(
@@ -1493,24 +1517,35 @@ impl MediaBackend for VideoBackend {
     }
 
     fn close(&mut self) {
+        let was_open =
+            self.stop_signal.is_some() || self.rx.is_some() || self.decoder_handle.is_some();
         if let Some(stop) = self.stop_signal.take() {
             stop.store(true, Ordering::Release);
         }
         // Drop Receiver → Sender in decoder thread gets Err next send → thread exits.
         self.rx = None;
 
-        if let Some(ref counters) = self.counters {
-            counters.emit_trace_comment();
-        }
-
-        // Free the last registered buffer.
+        // Drop any cached frame/resources held on the frontend side before joining.
         if let (Some(res), Some(handle)) = (&self.resources, self.last_handle.take()) {
             res.free(handle);
         }
         self.cached_frame = None;
         self.pending = None;
         self.resources = None;
-        info!("VideoBackend: closed");
+
+        // Join the decoder thread before returning so libva/FFmpeg hw contexts
+        // finish tearing down before process exit runs driver destructors.
+        if let Some(handle) = self.decoder_handle.take() {
+            let _ = handle.join();
+        }
+
+        if let Some(counters) = self.counters.take() {
+            counters.emit_trace_comment();
+        }
+
+        if was_open {
+            info!("VideoBackend: closed");
+        }
     }
 
     fn thumbnail(

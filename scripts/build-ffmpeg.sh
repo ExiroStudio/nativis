@@ -154,7 +154,7 @@ dav1d SHA:    $DAV1D_COMMIT
 To rebuild on Linux (and relink nativis against a custom FFmpeg):
   bash scripts/build-ffmpeg.sh --target linux --prefix /path/to/ffmpeg-prefix
   PKG_CONFIG_PATH="/path/to/ffmpeg-prefix/lib/pkgconfig" \\
-    cargo build --release --bin nativis --target x86_64-unknown-linux-gnu --features nativis-plugin-video/bundle-ffmpeg
+    cargo build --release --bin nativis --target x86_64-unknown-linux-gnu --features nativis-plugin-video/bundle-ffmpeg,nativis-plugin-video/vaapi
 EOF
   (
     cd "$SOURCES_OUT"

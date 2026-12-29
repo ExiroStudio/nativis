@@ -66,6 +66,26 @@ fn build_plugin_manager() -> PluginManager {
 }
 
 const EMBEDDED_SAMPLE_IMAGE: &[u8] = include_bytes!("../assets/samples/nativis-sample.png");
+const EMBEDDED_SAMPLE_VIDEO: &[u8] = include_bytes!("../assets/samples/nativis-sample.webm");
+
+fn materialize_embedded_sample(filename: &str, bytes: &[u8]) -> Result<std::path::PathBuf> {
+    let sample_dir = UserConfig::config_dir().join("samples");
+    std::fs::create_dir_all(&sample_dir)?;
+    let target = sample_dir.join(filename);
+    let needs_write = match std::fs::metadata(&target) {
+        Ok(meta) => meta.len() != bytes.len() as u64,
+        Err(_) => true,
+    };
+    if needs_write {
+        std::fs::write(&target, bytes)?;
+        info!(
+            "Materialized embedded CC0 sample '{}' to '{}'",
+            filename,
+            target.display()
+        );
+    }
+    Ok(target)
+}
 
 fn resolve_sample_fallback_image() -> Result<std::path::PathBuf> {
     let mut candidates = vec![std::path::PathBuf::from(
@@ -83,21 +103,7 @@ fn resolve_sample_fallback_image() -> Result<std::path::PathBuf> {
         }
     }
 
-    let sample_dir = UserConfig::config_dir().join("samples");
-    std::fs::create_dir_all(&sample_dir)?;
-    let target = sample_dir.join("nativis-sample.png");
-    let needs_write = match std::fs::metadata(&target) {
-        Ok(meta) => meta.len() != EMBEDDED_SAMPLE_IMAGE.len() as u64,
-        Err(_) => true,
-    };
-    if needs_write {
-        std::fs::write(&target, EMBEDDED_SAMPLE_IMAGE)?;
-        info!(
-            "Materialized embedded CC0 sample wallpaper to '{}'",
-            target.display()
-        );
-    }
-    Ok(target)
+    materialize_embedded_sample("nativis-sample.png", EMBEDDED_SAMPLE_IMAGE)
 }
 
 fn resolve_default_sample_media() -> Result<std::path::PathBuf> {
@@ -116,11 +122,12 @@ fn resolve_default_sample_media() -> Result<std::path::PathBuf> {
             return Ok(cand);
         }
     }
-    resolve_sample_fallback_image()
+    materialize_embedded_sample("nativis-sample.webm", EMBEDDED_SAMPLE_VIDEO)
 }
 
 fn prepare_ui_wallpapers(plugin_manager: &PluginManager) -> Vec<nativis_core::WallpaperEntry> {
     let _ = resolve_sample_fallback_image();
+    let _ = resolve_default_sample_media();
     let mut dirs = PluginManager::default_search_dirs();
     for extra in [
         std::path::PathBuf::from("assets/samples"),
