@@ -132,6 +132,14 @@ fn main() -> Result<()> {
                 );
                 return Ok(());
             }
+            "--license" | "license" => {
+                print!("{}", include_str!("../LICENSE"));
+                return Ok(());
+            }
+            "--notices" | "notices" => {
+                print!("{}", include_str!("../THIRD_PARTY_NOTICES.md"));
+                return Ok(());
+            }
             "status" => {
                 if is_daemon_running() {
                     match send_command(&IpcCommand::GetStatus) {
@@ -209,6 +217,8 @@ fn main() -> Result<()> {
                 println!("  nativis stop            Stop background daemon");
                 println!("  nativis restart         Restart background daemon");
                 println!("  nativis --version       Show binary version and git commit");
+                println!("  nativis --license       Show Nativis license (Apache-2.0)");
+                println!("  nativis --notices       Show third-party license notices");
                 println!("  nativis --help          Show this help message");
                 return Ok(());
             }

@@ -30,6 +30,7 @@ where
     info!("Starting Nativis UI...");
 
     let app = AppWindow::new().context("failed to create UI window")?;
+    app.set_app_version(env!("CARGO_PKG_VERSION").into());
     let models: Vec<WallpaperData> = wallpapers.into_iter().map(to_slint_wallpaper).collect();
     app.set_wallpapers(ModelRc::new(VecModel::from(models)));
 

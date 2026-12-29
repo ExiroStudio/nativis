@@ -18,6 +18,9 @@ platforms/kde-wayland/contents/ui/libnativis_v2_core.so
 platforms/kde-wayland/contents/ui/libnativisplugin.so
 platforms/kde-x11/contents/ui/libnativis_v1_core.so
 platforms/kde-x11/contents/ui/libnativisplugin.so
+platforms/*/LICENSE
+platforms/*/THIRD_PARTY_NOTICES.md
+platforms/*/licenses/
 evidence*
 clips
 *.old

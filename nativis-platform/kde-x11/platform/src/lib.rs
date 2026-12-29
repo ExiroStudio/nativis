@@ -17,6 +17,10 @@ const METADATA_JSON: &[u8] = include_bytes!("../../../../platforms/kde-x11/metad
 const MANIFEST_TOML: &[u8] = include_bytes!("../../../../platforms/kde-x11/manifest.toml");
 const MAIN_QML: &[u8] = include_bytes!("../../../../platforms/kde-x11/contents/ui/main.qml");
 const QMLDIR: &[u8] = include_bytes!("../../../../platforms/kde-x11/contents/ui/qmldir");
+const ROOT_LICENSE: &[u8] = include_bytes!("../../../../LICENSE");
+const THIRD_PARTY_NOTICES: &[u8] = include_bytes!("../../../../THIRD_PARTY_NOTICES.md");
+const QT_LGPL_3_0: &[u8] = include_bytes!("../../../../licenses/LGPL-3.0.txt");
+const QT_GPL_3_0: &[u8] = include_bytes!("../../../../licenses/GPL-3.0.txt");
 include!(concat!(env!("OUT_DIR"), "/embedded_bundle.rs"));
 
 fn install_embedded_bundle(target_dir: &Path) -> Result<()> {
@@ -32,10 +36,19 @@ fn install_embedded_bundle(target_dir: &Path) -> Result<()> {
     })?;
 
     let ui_dir = target_dir.join("contents/ui");
+    let licenses_dir = target_dir.join("licenses");
     fs::create_dir_all(&ui_dir)?;
+    fs::create_dir_all(&licenses_dir)?;
 
     fs::write(target_dir.join("metadata.json"), METADATA_JSON)?;
     fs::write(target_dir.join("manifest.toml"), MANIFEST_TOML)?;
+    fs::write(target_dir.join("LICENSE"), ROOT_LICENSE)?;
+    fs::write(
+        target_dir.join("THIRD_PARTY_NOTICES.md"),
+        THIRD_PARTY_NOTICES,
+    )?;
+    fs::write(licenses_dir.join("LGPL-3.0.txt"), QT_LGPL_3_0)?;
+    fs::write(licenses_dir.join("GPL-3.0.txt"), QT_GPL_3_0)?;
 
     fs::write(ui_dir.join("main.qml"), MAIN_QML)?;
     fs::write(ui_dir.join("qmldir"), QMLDIR)?;
@@ -96,6 +109,10 @@ impl KdePlatform {
         let checks = [
             "metadata.json",
             "manifest.toml",
+            "LICENSE",
+            "THIRD_PARTY_NOTICES.md",
+            "licenses/LGPL-3.0.txt",
+            "licenses/GPL-3.0.txt",
             "contents/ui/main.qml",
             "contents/ui/qmldir",
             "contents/ui/libnativisplugin.so",
@@ -114,13 +131,28 @@ impl KdePlatform {
         ) || file_differs_from_bytes(
             &self.installed_plugin_dir.join("manifest.toml"),
             MANIFEST_TOML,
-        ) || file_differs_from_bytes(
-            &self.installed_plugin_dir.join("contents/ui/main.qml"),
-            MAIN_QML,
-        ) || file_differs_from_bytes(
-            &self.installed_plugin_dir.join("contents/ui/qmldir"),
-            QMLDIR,
-        ) {
+        ) || file_differs_from_bytes(&self.installed_plugin_dir.join("LICENSE"), ROOT_LICENSE)
+            || file_differs_from_bytes(
+                &self.installed_plugin_dir.join("THIRD_PARTY_NOTICES.md"),
+                THIRD_PARTY_NOTICES,
+            )
+            || file_differs_from_bytes(
+                &self.installed_plugin_dir.join("licenses/LGPL-3.0.txt"),
+                QT_LGPL_3_0,
+            )
+            || file_differs_from_bytes(
+                &self.installed_plugin_dir.join("licenses/GPL-3.0.txt"),
+                QT_GPL_3_0,
+            )
+            || file_differs_from_bytes(
+                &self.installed_plugin_dir.join("contents/ui/main.qml"),
+                MAIN_QML,
+            )
+            || file_differs_from_bytes(
+                &self.installed_plugin_dir.join("contents/ui/qmldir"),
+                QMLDIR,
+            )
+        {
             return true;
         }
 

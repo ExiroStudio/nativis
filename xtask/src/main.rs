@@ -111,10 +111,31 @@ fn bundle_kde_wayland() {
         let _ = fs::copy(qmldir_src, ui_dir.join("qmldir"));
     }
 
+    copy_bundle_licenses(&workspace_root, &bundle_dir);
+
     println!(
         "Bundle kde-wayland assembled successfully at {:?}!",
         bundle_dir
     );
+}
+
+fn copy_bundle_licenses(workspace_root: &Path, bundle_dir: &Path) {
+    let license_src = workspace_root.join("LICENSE");
+    if license_src.exists() {
+        fs::copy(&license_src, bundle_dir.join("LICENSE")).unwrap();
+    }
+    let notices_src = workspace_root.join("THIRD_PARTY_NOTICES.md");
+    if notices_src.exists() {
+        fs::copy(&notices_src, bundle_dir.join("THIRD_PARTY_NOTICES.md")).unwrap();
+    }
+    let licenses_dst = bundle_dir.join("licenses");
+    fs::create_dir_all(&licenses_dst).unwrap();
+    for fname in ["LGPL-3.0.txt", "GPL-3.0.txt"] {
+        let src = workspace_root.join("licenses").join(fname);
+        if src.exists() {
+            fs::copy(&src, licenses_dst.join(fname)).unwrap();
+        }
+    }
 }
 
 fn bundle_kde() {
@@ -215,6 +236,7 @@ fn bundle_kde() {
         "Description": "High-performance multimedia wallpaper engine",
         "Icon": "preferences-desktop-wallpaper",
         "Id": "com.nativis.wallpaper",
+        "License": "Apache-2.0",
         "Name": "Nativis Wallpaper",
         "ServiceTypes": [
             "Plasma/Wallpaper"
@@ -232,6 +254,8 @@ version = "1.0.0"
 protocol = 4
 "#;
     fs::write(bundle_dir.join("manifest.toml"), manifest).unwrap();
+
+    copy_bundle_licenses(&workspace_root, &bundle_dir);
 
     println!("Bundle kde-x11 assembled successfully!");
 }
