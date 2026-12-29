@@ -52,13 +52,31 @@ Official release binaries bundle our own minimal `LGPL-2.1-or-later` build of FF
 
 | Build | VP8/VP9/AV1 | H.264/HEVC | Hardware decode |
 |---|---|---|---|
-| **Release binaries** | bundled | not included | Linux: VAAPI (`vp8_vaapi`, `vp9_vaapi`, `av1_vaapi`, `scale_vaapi`) proven on `/dev/dri/renderD*` with `libdav1d` CPU fallback (requires runtime `libva`/`libva-drm`). Windows: D3D11VA (`vp9_d3d11va`/`d3d11va2`, `av1_d3d11va`/`d3d11va2`) configured in build script (unverified locally in this Linux environment) |
-| **Built from source with system FFmpeg** | depends on system | depends on system | depends on system |
+| **Release binaries** | ✅ bundled | ❌ not included | Linux: VAAPI (`vp8_vaapi`, `vp9_vaapi`, `av1_vaapi`, `scale_vaapi`) proven on `/dev/dri/renderD*` with `libdav1d` CPU fallback (requires runtime `libva`/`libva-drm`). Windows: D3D11VA (`vp9_d3d11va`/`d3d11va2`, `av1_d3d11va`/`d3d11va2`) configured in build script (unverified locally in this Linux environment) |
+| **Built from source with system FFmpeg** | ⚙️ depends on system | ⚙️ depends on system | ⚙️ depends on system |
 
-### Containers & Image Formats
+### Codec & Image Format Matrix
 
-* **Containers (Release binaries):** **MKV / WebM** (`matroska` demuxer: `.mkv`, `.webm`) and **MP4 / MOV / M4V** (`mov` demuxer: `.mp4`, `.mov`, `.m4v`). Source builds linked against full system FFmpeg can also open `.avi`, `.ts`, `.flv`, and `.wmv` if supported by the system FFmpeg build.
-* **Images:** **PNG**, **JPEG** (`.jpg`, `.jpeg`), and **WebP** (`image` crate configured with `png`, `jpeg`, `webp`).
+| Codec / Format | Type | Release Binaries | Source Build (System FFmpeg) | Hardware Decode (Release) | Reason / Notes |
+|:---|:---:|:---:|:---:|:---|:---|
+| **VP8** (`vp8`) | Video | ✅ | ⚙️ Depends on system FFmpeg | ✅ Linux VAAPI (`vp8_vaapi`), ❌ D3D11VA (FFmpeg has no `vp8_d3d11va`, CPU decode on Windows) | Enabled in minimal `LGPL-2.1` FFmpeg build (`--enable-decoder=vp8`, `--enable-parser=vp8`). |
+| **VP9** (`vp9`) | Video | ✅ | ⚙️ Depends on system FFmpeg | ✅ Linux VAAPI (`vp9_vaapi`), Windows D3D11VA (`vp9_d3d11va` / `vp9_d3d11va2`) | Enabled in minimal `LGPL-2.1` FFmpeg build (`--enable-decoder=vp9`, `--enable-parser=vp9`). |
+| **AV1** (`av1` / `libdav1d`) | Video | ✅ | ⚙️ Depends on system FFmpeg | ✅ Linux VAAPI (`av1_vaapi`), Windows D3D11VA (`av1_d3d11va` / `av1_d3d11va2`), CPU fallback via `libdav1d` | Native `av1` used for HW decode; static `dav1d` `1.6.0` (`BSD-2-Clause`) used as software baseline. |
+| **H.264 / AVC** (`h264`, `libx264`) | Video | ❌ | ⚙️ Depends on system FFmpeg | ❌ | Not bundled in official releases: intentionally excluded from minimal `--disable-everything` `LGPL-2.1` FFmpeg build (licensing & codec-distribution scope). Convert to VP9/AV1 or build from source with system FFmpeg. |
+| **HEVC / H.265** (`hevc`, `libx265`) | Video | ❌ | ⚙️ Depends on system FFmpeg | ❌ | Not bundled in official releases: intentionally excluded from minimal `--disable-everything` `LGPL-2.1` FFmpeg build (licensing & codec-distribution scope). Convert to VP9/AV1 or build from source with system FFmpeg. |
+| **Other video codecs** (`mpeg4`, `vc1`, `wmv`, `theora`, `prores`, etc.) | Video | ❌ | ⚙️ Depends on system FFmpeg | ❌ | Disabled by `--disable-everything` in release FFmpeg build to keep the binary minimal (`VP8`/`VP9`/`AV1` only). |
+| **PNG** (`.png`) | Image | ✅ | ✅ | GPU upload / shader scaling | Enabled in `image` crate (`png` feature). |
+| **JPEG** (`.jpg`, `.jpeg`) | Image | ✅ | ✅ | GPU upload / shader scaling | Enabled in `image` crate (`jpeg` feature). |
+| **WebP** (`.webp`) | Image | ✅ | ✅ | GPU upload / shader scaling | Enabled in `image` crate (`webp` feature). |
+| **BMP / GIF / TGA** (`.bmp`, `.gif`, `.tga`) | Image | ❌ | ❌ | ❌ | Extensions exist in `ImageBackend::supports`, but Cargo features on `image = "0.25"` are restricted to `["png", "jpeg", "webp"]`. |
+
+### Containers
+
+| Container / Extension | Release Binaries | Source Build (System FFmpeg) | Reason / Notes |
+|:---|:---:|:---:|:---|
+| **MKV / WebM** (`.mkv`, `.webm`) | ✅ | ⚙️ Depends on system FFmpeg | Enabled via `--enable-demuxer=matroska` (must carry VP8, VP9, or AV1 stream in release builds). |
+| **MP4 / MOV / M4V** (`.mp4`, `.mov`, `.m4v`) | ✅ | ⚙️ Depends on system FFmpeg | Enabled via `--enable-demuxer=mov` (must carry VP8, VP9, or AV1 stream in release builds; H.264/HEVC streams are rejected with an error). |
+| **AVI / TS / FLV / WMV** (`.avi`, `.ts`, `.flv`, `.wmv`) | ❌ | ⚙️ Depends on system FFmpeg | Recognized by `VideoBackend::supports`, but their demuxers are disabled by `--disable-everything` in release builds. |
 
 ### Converting H.264 / HEVC Videos to VP9 or AV1
 
