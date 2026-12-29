@@ -7,8 +7,8 @@ authors.workspace = true
 
 [features]
 default = []
-bundle-ffmpeg = ["ffmpeg-next/build", "dep:ffmpeg-sys-next", "ffmpeg-sys-next/build-portable"]
-vaapi = ["bundle-ffmpeg", "ffmpeg-sys-next/build-vaapi"]
+bundle-ffmpeg = ["ffmpeg-next/static"]
+vaapi = ["bundle-ffmpeg"]
 
 [dependencies]
 nativis-core  = { workspace = true }
@@ -18,9 +18,8 @@ tracing   = { workspace = true }
 thiserror = { workspace = true }
 crossbeam-channel = { workspace = true }
 
-# Direct libav bindings (links system FFmpeg by default, or builds bundled static with feature 'bundle-ffmpeg')
+# Direct libav bindings (links system FFmpeg by default, or prebuilt static FFmpeg via PKG_CONFIG_PATH + bundle-ffmpeg)
 ffmpeg-next = { workspace = true }
-ffmpeg-sys-next = { version = "9", optional = true }
 
 [dev-dependencies]
 nativis-runtime       = { workspace = true }

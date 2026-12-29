@@ -3122,7 +3122,6 @@ version = "0.1.0"
 dependencies = [
  "crossbeam-channel",
  "ffmpeg-next",
- "ffmpeg-sys-next",
  "libc",
  "nativis-asset",
  "nativis-core",

@@ -63,6 +63,171 @@ use nativis_core::{
 
 pub use frame::DecodedFrame;
 
+/// Audit report of the linked FFmpeg libraries at runtime.
+#[derive(Debug, Clone)]
+pub struct FfmpegAuditReport {
+    pub avutil_license: String,
+    pub avcodec_license: String,
+    pub decoders: Vec<String>,
+    pub parsers: Vec<String>,
+}
+
+/// Inspects the linked FFmpeg runtime license strings and registered decoders/parsers.
+pub fn ffmpeg_build_audit() -> FfmpegAuditReport {
+    let cstr_to_string = |ptr: *const std::os::raw::c_char| -> String {
+        if ptr.is_null() {
+            String::new()
+        } else {
+            unsafe { std::ffi::CStr::from_ptr(ptr) }
+                .to_string_lossy()
+                .into_owned()
+        }
+    };
+
+    let avutil_license = cstr_to_string(unsafe { ffi::avutil_license() });
+    let avcodec_license = cstr_to_string(unsafe { ffi::avcodec_license() });
+
+    let mut decoders = Vec::new();
+    let mut opaque: *mut std::ffi::c_void = std::ptr::null_mut();
+    loop {
+        let codec = unsafe { ffi::av_codec_iterate(&mut opaque) };
+        if codec.is_null() {
+            break;
+        }
+        if unsafe { ffi::av_codec_is_decoder(codec) } != 0 {
+            let name = cstr_to_string(unsafe { (*codec).name });
+            if !name.is_empty() {
+                decoders.push(name);
+            }
+        }
+    }
+
+    let mut parsers = Vec::new();
+    let mut parser_opaque: *mut std::ffi::c_void = std::ptr::null_mut();
+    loop {
+        let parser = unsafe { ffi::av_parser_iterate(&mut parser_opaque) };
+        if parser.is_null() {
+            break;
+        }
+        for &cid in unsafe { &(*parser).codec_ids } {
+            if cid != ffi::AVCodecID::AV_CODEC_ID_NONE {
+                let cname = cstr_to_string(unsafe { ffi::avcodec_get_name(cid) });
+                if !cname.is_empty() && !parsers.contains(&cname) {
+                    parsers.push(cname);
+                }
+            }
+        }
+    }
+
+    FfmpegAuditReport {
+        avutil_license,
+        avcodec_license,
+        decoders,
+        parsers,
+    }
+}
+
+/// Verifies that the linked FFmpeg is LGPL-2.1-or-later and contains no H.264/HEVC decoders or parsers.
+pub fn verify_lgpl_minimal_ffmpeg() -> Result<FfmpegAuditReport, String> {
+    let report = ffmpeg_build_audit();
+    if !report.avutil_license.starts_with("LGPL version 2.1") {
+        return Err(format!(
+            "Expected LGPL version 2.1 from avutil_license(), got '{}'",
+            report.avutil_license
+        ));
+    }
+    if !report.avcodec_license.starts_with("LGPL version 2.1") {
+        return Err(format!(
+            "Expected LGPL version 2.1 from avcodec_license(), got '{}'",
+            report.avcodec_license
+        ));
+    }
+
+    for forbidden in ["h264", "hevc", "h265", "libx264", "libx265", "libopenh264"] {
+        if report.decoders.iter().any(|d| {
+            d.eq_ignore_ascii_case(forbidden) || d.to_ascii_lowercase().contains(forbidden)
+        }) {
+            return Err(format!(
+                "Forbidden decoder '{}' found in FFmpeg build: {:?}",
+                forbidden, report.decoders
+            ));
+        }
+        if report.parsers.iter().any(|p| {
+            p.eq_ignore_ascii_case(forbidden) || p.to_ascii_lowercase().contains(forbidden)
+        }) {
+            return Err(format!(
+                "Forbidden parser '{}' found in FFmpeg build: {:?}",
+                forbidden, report.parsers
+            ));
+        }
+    }
+
+    for required in ["vp8", "vp9", "av1", "libdav1d"] {
+        if !report.decoders.iter().any(|d| d == required) {
+            return Err(format!(
+                "Required decoder '{}' missing from FFmpeg build: {:?}",
+                required, report.decoders
+            ));
+        }
+    }
+
+    Ok(report)
+}
+
+fn codec_name_from_id(codec_id: ffi::AVCodecID) -> String {
+    unsafe {
+        let ptr = ffi::avcodec_get_name(codec_id);
+        if !ptr.is_null() {
+            std::ffi::CStr::from_ptr(ptr).to_string_lossy().into_owned()
+        } else {
+            "unknown".to_string()
+        }
+    }
+}
+
+fn unsupported_codec_message(codec_name: &str) -> String {
+    format!(
+        "Unsupported video codec '{}': official Nativis releases bundle VP8, VP9, and AV1 decoders only (H.264/HEVC are not included). Convert the file to VP9 or AV1 (for example: ffmpeg -i input.mp4 -c:v libvpx-vp9 -crf 30 -b:v 0 -an output.webm) or build Nativis from source against system FFmpeg.",
+        codec_name
+    )
+}
+
+unsafe fn find_preferred_hw_codec(codec_id: ffi::AVCodecID) -> *const ffi::AVCodec {
+    // When libdav1d and native av1 are both enabled, FFmpeg registers libdav1d
+    // first; native `av1` carries the VAAPI / D3D11VA hw_configs.
+    if codec_id == ffi::AVCodecID::AV_CODEC_ID_AV1 {
+        let native_av1 = ffi::avcodec_find_decoder_by_name(c"av1".as_ptr());
+        if !native_av1.is_null() {
+            return native_av1;
+        }
+    }
+    ffi::avcodec_find_decoder(codec_id)
+}
+
+fn open_hardware_video_decoder(
+    context: ffmpeg::codec::context::Context,
+    codec_id: ffi::AVCodecID,
+) -> Result<ffmpeg::decoder::Video, ffmpeg::Error> {
+    if codec_id == ffi::AVCodecID::AV_CODEC_ID_AV1 {
+        if let Some(native_av1) = ffmpeg::codec::decoder::find_by_name("av1") {
+            return context.decoder().open_as(native_av1)?.video();
+        }
+    }
+    context.decoder().video()
+}
+
+fn open_software_video_decoder(
+    context: ffmpeg::codec::context::Context,
+    codec_id: ffi::AVCodecID,
+) -> Result<ffmpeg::decoder::Video, ffmpeg::Error> {
+    if codec_id == ffi::AVCodecID::AV_CODEC_ID_AV1 {
+        if let Some(dav1d) = ffmpeg::codec::decoder::find_by_name("libdav1d") {
+            return context.decoder().open_as(dav1d)?.video();
+        }
+    }
+    context.decoder().video()
+}
+
 // ── Instrumentation ───────────────────────────────────────────────────────────
 const METRICS_INTERVAL: u64 = 300; // log every N published frames
 
@@ -779,7 +944,7 @@ fn configure_hardware_decoder(
     let (experiment_pool_size, experiment_unsafe) = experiment_hw_pool_config_from_env();
 
     unsafe {
-        let codec = ffi::avcodec_find_decoder((*context.as_ptr()).codec_id);
+        let codec = find_preferred_hw_codec((*context.as_ptr()).codec_id);
         if codec.is_null() {
             return Err("FFmpeg could not find a decoder for the stream".into());
         }
@@ -1103,24 +1268,14 @@ impl MediaBackend for VideoBackend {
                         MediaError::Open(format!("Failed to initialize codec context: {}", e))
                     })?;
 
-            let decoder_available = unsafe {
-                let codec_id = (*codec_ctx.as_ptr()).codec_id;
-                !ffi::avcodec_find_decoder(codec_id).is_null()
-            };
+            let codec_id = unsafe { (*codec_ctx.as_ptr()).codec_id };
+            let decoder_available = unsafe { !ffi::avcodec_find_decoder(codec_id).is_null() };
 
             if !decoder_available {
-                let codec_name = unsafe {
-                    let ptr = ffi::avcodec_get_name((*codec_ctx.as_ptr()).codec_id);
-                    if !ptr.is_null() {
-                        std::ffi::CStr::from_ptr(ptr).to_string_lossy().into_owned()
-                    } else {
-                        "unknown".to_string()
-                    }
-                };
-                return Err(MediaError::Open(format!(
-                    "No FFmpeg decoder found for codec '{}' (e.g. system lacks {} decoder). Please use H.264/VP9/AV1 or install full codec packages.",
-                    codec_name, codec_name
-                )));
+                let codec_name = codec_name_from_id(codec_id);
+                let msg = unsupported_codec_message(&codec_name);
+                warn!("VideoBackend::open failed for '{}': {}", path_str, msg);
+                return Err(MediaError::Open(msg));
             }
         }
 
@@ -1378,10 +1533,20 @@ impl MediaBackend for VideoBackend {
             .best(MediaType::Video)
             .ok_or_else(|| MediaError::Open(format!("No video stream in '{}'", path.display())))?;
         let index = stream.index();
-        let mut decoder = ffmpeg::codec::context::Context::from_parameters(stream.parameters())
-            .map_err(|e| MediaError::Decode(format!("Codec context error: {}", e)))?
-            .decoder()
-            .video()
+        let codec_ctx = ffmpeg::codec::context::Context::from_parameters(stream.parameters())
+            .map_err(|e| MediaError::Decode(format!("Codec context error: {}", e)))?;
+        let codec_id = unsafe { (*codec_ctx.as_ptr()).codec_id };
+        if unsafe { ffi::avcodec_find_decoder(codec_id).is_null() } {
+            let codec_name = codec_name_from_id(codec_id);
+            let msg = unsupported_codec_message(&codec_name);
+            warn!(
+                "VideoBackend::thumbnail skipped '{}': {}",
+                path.display(),
+                msg
+            );
+            return Err(MediaError::Decode(msg));
+        }
+        let mut decoder = open_software_video_decoder(codec_ctx, codec_id)
             .map_err(|e| MediaError::Decode(format!("Video decoder error: {}", e)))?;
 
         if input.duration() > 2_000_000 {
@@ -1919,7 +2084,13 @@ fn decoder_thread(
             configure_software_threads(&mut context, stream_width, stream_height);
         }
 
-        let mut decoder = match context.decoder().video() {
+        let codec_id = unsafe { (*context.as_ptr()).codec_id };
+        let open_result = if hardware.is_some() {
+            open_hardware_video_decoder(context, codec_id)
+        } else {
+            open_software_video_decoder(context, codec_id)
+        };
+        let mut decoder = match open_result {
             Ok(decoder) => decoder,
             Err(error) if hardware.is_some() && preference == DecodePreference::Auto => {
                 warn!(
@@ -1936,7 +2107,7 @@ fn decoder_thread(
                         }
                     };
                 configure_software_threads(&mut software_context, stream_width, stream_height);
-                match software_context.decoder().video() {
+                match open_software_video_decoder(software_context, codec_id) {
                     Ok(decoder) => decoder,
                     Err(error) => {
                         error!("[NATIVIS DECODE] software decoder open failed: {}", error);
@@ -3333,5 +3504,20 @@ mod tests {
             should_apply_experiment_pool_override(Some(6), min_safe, true),
             Some(6)
         );
+    }
+
+    #[test]
+    fn test_verify_ffmpeg_lgpl_minimal_gate() {
+        let enforce = cfg!(feature = "bundle-ffmpeg")
+            || std::env::var("NATIVIS_STRICT_FFMPEG_GATE").as_deref() == Ok("1");
+        if enforce {
+            let report = verify_lgpl_minimal_ffmpeg()
+                .expect("FFmpeg build must be LGPL-2.1 with VP8/VP9/AV1 only and no H.264/HEVC");
+            assert!(report.avutil_license.starts_with("LGPL version 2.1"));
+        } else {
+            // System-FFmpeg builds must still report non-empty runtime metadata without panicking.
+            let report = ffmpeg_build_audit();
+            assert!(!report.avutil_license.is_empty());
+        }
     }
 }

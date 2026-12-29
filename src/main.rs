@@ -75,7 +75,7 @@ fn prepare_ui_wallpapers(plugin_manager: &PluginManager) -> Vec<nativis_core::Wa
     )
 }
 
-fn apply_wallpaper_via_ipc(target_path: &str) {
+fn apply_wallpaper_via_ipc(target_path: &str) -> Result<String, String> {
     info!("UI requested to apply wallpaper: {}", target_path);
     let cmd = IpcCommand::SetWallpaper {
         uri: target_path.to_string(),
@@ -85,27 +85,36 @@ fn apply_wallpaper_via_ipc(target_path: &str) {
     match send_command(&cmd) {
         Ok(IpcResponse::Ok { message }) => {
             info!("Daemon applied wallpaper: {}", message);
+            Ok(message)
         }
         Ok(IpcResponse::Error { message }) => {
             warn!("Daemon reported error applying wallpaper: {}", message);
+            Err(message)
         }
         Ok(other) => {
             info!("Daemon response: {:?}", other);
+            Ok(format!("Daemon response: {:?}", other))
         }
         Err(e) => {
-            warn!(
+            let msg = format!(
                 "Could not reach daemon via IPC ({}). Engine may be offline.",
                 e
             );
+            warn!("{}", msg);
+            Err(msg)
         }
     }
 }
 
 fn launch_ui(default_wallpaper: Option<&str>) -> Result<()> {
     ensure_daemon_running(default_wallpaper)?;
+    let initial_status = match send_command(&IpcCommand::GetStatus) {
+        Ok(IpcResponse::Status(status)) => status.last_error.map(|e| (e, true)),
+        _ => None,
+    };
     let plugin_manager = build_plugin_manager();
     let wallpapers = prepare_ui_wallpapers(&plugin_manager);
-    nativis_ui::run_ui(wallpapers, apply_wallpaper_via_ipc)
+    nativis_ui::run_ui(wallpapers, initial_status, apply_wallpaper_via_ipc)
 }
 
 fn main() -> Result<()> {
@@ -133,12 +142,30 @@ fn main() -> Result<()> {
                 return Ok(());
             }
             "--license" | "license" => {
-                print!("{}", include_str!("../LICENSE"));
+                use std::io::Write;
+                let _ = std::io::stdout().write_all(include_bytes!("../LICENSE"));
                 return Ok(());
             }
             "--notices" | "notices" => {
-                print!("{}", include_str!("../THIRD_PARTY_NOTICES.md"));
+                use std::io::Write;
+                let _ = std::io::stdout().write_all(include_bytes!("../THIRD_PARTY_NOTICES.md"));
                 return Ok(());
+            }
+            "--verify-ffmpeg" => {
+                #[cfg(any(not(target_os = "windows"), feature = "video"))]
+                {
+                    let report = nativis_plugin_video::verify_lgpl_minimal_ffmpeg()
+                        .map_err(|e| anyhow::anyhow!("FFmpeg verification gate failed: {}", e))?;
+                    println!("avutil_license:  {}", report.avutil_license);
+                    println!("avcodec_license: {}", report.avcodec_license);
+                    println!("decoders:        {:?}", report.decoders);
+                    println!("parsers:         {:?}", report.parsers);
+                    return Ok(());
+                }
+                #[cfg(not(any(not(target_os = "windows"), feature = "video")))]
+                {
+                    anyhow::bail!("Built without video feature");
+                }
             }
             "status" => {
                 if is_daemon_running() {
@@ -323,6 +350,7 @@ fn run_daemon(initial_wallpaper: Option<&str>) -> Result<()> {
 
     let resources = Arc::new(ResourceManager::new());
     let current_wallpaper = Arc::new(RwLock::new(initial_wallpaper.map(|s| s.to_string())));
+    let last_error: Arc<RwLock<Option<String>>> = Arc::new(RwLock::new(None));
     // `is_paused` = explicit user pause (IPC). `platform_paused` = fullscreen/lock/display-off.
     let is_paused = Arc::new(AtomicBool::new(false));
     let platform_paused = Arc::new(AtomicBool::new(false));
@@ -388,6 +416,7 @@ fn run_daemon(initial_wallpaper: Option<&str>) -> Result<()> {
         command_tx.clone(),
         resources.clone(),
         current_wallpaper.clone(),
+        last_error.clone(),
         is_paused.clone(),
         platform_paused.clone(),
     );
@@ -409,10 +438,12 @@ fn run_daemon(initial_wallpaper: Option<&str>) -> Result<()> {
 
     let clock = MediaClock::new();
     if let Err(e) = backend.open(&asset_path, &clock, &resources) {
-        warn!(
+        let msg = format!(
             "Failed to open initial wallpaper '{}': {}. Falling back to default static image.",
             initial_uri, e
         );
+        warn!("{}", msg);
+        *last_error.write() = Some(msg);
         let fallback = AssetPath::parse("CuteBunny.jpg")?;
         let mut fallback_backend = plugin_manager
             .open(&fallback)
@@ -447,6 +478,7 @@ fn start_ipc_server(
     command_tx: Sender<RuntimeCommand>,
     resources: Arc<ResourceManager>,
     current_wallpaper: Arc<RwLock<Option<String>>>,
+    last_error: Arc<RwLock<Option<String>>>,
     is_paused: Arc<AtomicBool>,
     platform_paused: Arc<AtomicBool>,
 ) -> std::thread::JoinHandle<()> {
@@ -469,6 +501,7 @@ fn start_ipc_server(
             let cmd_tx = command_tx.clone();
             let res = resources.clone();
             let cur_wp = current_wallpaper.clone();
+            let err_state = last_error.clone();
             let paused = is_paused.clone();
             let plat = platform_paused.clone();
 
@@ -478,7 +511,9 @@ fn start_ipc_server(
                 let mut line = String::new();
                 if reader.read_line(&mut line).is_ok() {
                     if let Ok(cmd) = serde_json::from_str::<IpcCommand>(&line) {
-                        let resp = handle_ipc_command(cmd, &cmd_tx, &res, &cur_wp, &paused, &plat);
+                        let resp = handle_ipc_command(
+                            cmd, &cmd_tx, &res, &cur_wp, &err_state, &paused, &plat,
+                        );
                         if let Ok(resp_json) = serde_json::to_string(&resp) {
                             let _ = stream.write_all(resp_json.as_bytes());
                             let _ = stream.write_all(b"\n");
@@ -496,6 +531,7 @@ fn start_ipc_server(
     command_tx: Sender<RuntimeCommand>,
     resources: Arc<ResourceManager>,
     current_wallpaper: Arc<RwLock<Option<String>>>,
+    last_error: Arc<RwLock<Option<String>>>,
     is_paused: Arc<AtomicBool>,
     platform_paused: Arc<AtomicBool>,
 ) -> std::thread::JoinHandle<()> {
@@ -553,6 +589,7 @@ fn start_ipc_server(
             let cmd_tx = command_tx.clone();
             let res = resources.clone();
             let cur_wp = current_wallpaper.clone();
+            let err_state = last_error.clone();
             let paused = is_paused.clone();
             let plat = platform_paused.clone();
 
@@ -565,7 +602,9 @@ fn start_ipc_server(
                 let mut line = String::new();
                 if reader.read_line(&mut line).is_ok() {
                     if let Ok(cmd) = serde_json::from_str::<IpcCommand>(&line) {
-                        let resp = handle_ipc_command(cmd, &cmd_tx, &res, &cur_wp, &paused, &plat);
+                        let resp = handle_ipc_command(
+                            cmd, &cmd_tx, &res, &cur_wp, &err_state, &paused, &plat,
+                        );
                         if let Ok(resp_json) = serde_json::to_string(&resp) {
                             let _ = stream.write_all(resp_json.as_bytes());
                             let _ = stream.write_all(b"\n");
@@ -583,6 +622,7 @@ fn start_ipc_server(
     _command_tx: Sender<RuntimeCommand>,
     _resources: Arc<ResourceManager>,
     _current_wallpaper: Arc<RwLock<Option<String>>>,
+    _last_error: Arc<RwLock<Option<String>>>,
     _is_paused: Arc<AtomicBool>,
     _platform_paused: Arc<AtomicBool>,
 ) -> std::thread::JoinHandle<()> {
@@ -594,6 +634,7 @@ fn handle_ipc_command(
     command_tx: &Sender<RuntimeCommand>,
     _resources: &ResourceManager,
     current_wallpaper: &RwLock<Option<String>>,
+    last_error: &RwLock<Option<String>>,
     is_paused: &AtomicBool,
     platform_paused: &AtomicBool,
 ) -> IpcResponse {
@@ -658,6 +699,7 @@ fn handle_ipc_command(
             match reply_rx.recv_timeout(std::time::Duration::from_secs(5)) {
                 Ok(Ok(())) => {
                     *current_wallpaper.write() = Some(uri.clone());
+                    *last_error.write() = None;
 
                     // Persist wallpaper choice and scaling mode in user config ONLY on verified success (C3)
                     let mut cfg = UserConfig::load();
@@ -675,12 +717,17 @@ fn handle_ipc_command(
                         message: format!("Wallpaper set to {} on {}", uri, target_desc),
                     }
                 }
-                Ok(Err(err)) => IpcResponse::Error {
-                    message: format!("Failed to open wallpaper: {}", err),
-                },
-                Err(_) => IpcResponse::Error {
-                    message: "Timed out waiting for wallpaper backend to initialize".into(),
-                },
+                Ok(Err(err)) => {
+                    let msg = format!("Failed to open wallpaper: {}", err);
+                    warn!("{}", msg);
+                    *last_error.write() = Some(msg.clone());
+                    IpcResponse::Error { message: msg }
+                }
+                Err(_) => {
+                    let msg = "Timed out waiting for wallpaper backend to initialize".to_string();
+                    *last_error.write() = Some(msg.clone());
+                    IpcResponse::Error { message: msg }
+                }
             }
         }
 
@@ -728,6 +775,7 @@ fn handle_ipc_command(
         }
         IpcCommand::GetStatus => {
             let wp = current_wallpaper.read().clone();
+            let err = last_error.read().clone();
             let env = detect_environment();
             let cfg = UserConfig::load();
             IpcResponse::Status(EngineStatus {
@@ -740,6 +788,7 @@ fn handle_ipc_command(
                 volume: cfg.volume,
                 active_sink: env.active_sink_name,
                 platform: env.desktop_environment,
+                last_error: err,
             })
         }
         IpcCommand::GetConfig => IpcResponse::Config(UserConfig::load()),

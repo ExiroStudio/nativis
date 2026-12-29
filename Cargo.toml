@@ -36,7 +36,7 @@ authors      = ["Nativis Contributors"]
 [workspace.dependencies]
 # Logging / tracing
 tracing            = "0.1"
-ffmpeg-next        = { version = "9", features = ["non-exhaustive-enums"] }
+ffmpeg-next        = { version = "9", default-features = false, features = ["codec", "format", "filter", "software-scaling", "non-exhaustive-enums"] }
 tracing-subscriber = { version = "0.3", features = ["env-filter", "fmt"] }
 
 # Error handling
