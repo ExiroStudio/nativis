@@ -65,8 +65,79 @@ fn build_plugin_manager() -> PluginManager {
     plugin_manager
 }
 
+const EMBEDDED_SAMPLE_IMAGE: &[u8] = include_bytes!("../assets/samples/nativis-sample.png");
+
+fn resolve_sample_fallback_image() -> Result<std::path::PathBuf> {
+    let mut candidates = vec![std::path::PathBuf::from(
+        "assets/samples/nativis-sample.png",
+    )];
+    if let Ok(exe) = std::env::current_exe() {
+        if let Some(dir) = exe.parent() {
+            candidates.push(dir.join("assets/samples/nativis-sample.png"));
+            candidates.push(dir.join("nativis-sample.png"));
+        }
+    }
+    for cand in candidates {
+        if cand.is_file() {
+            return Ok(cand);
+        }
+    }
+
+    let sample_dir = UserConfig::config_dir().join("samples");
+    std::fs::create_dir_all(&sample_dir)?;
+    let target = sample_dir.join("nativis-sample.png");
+    let needs_write = match std::fs::metadata(&target) {
+        Ok(meta) => meta.len() != EMBEDDED_SAMPLE_IMAGE.len() as u64,
+        Err(_) => true,
+    };
+    if needs_write {
+        std::fs::write(&target, EMBEDDED_SAMPLE_IMAGE)?;
+        info!(
+            "Materialized embedded CC0 sample wallpaper to '{}'",
+            target.display()
+        );
+    }
+    Ok(target)
+}
+
+fn resolve_default_sample_media() -> Result<std::path::PathBuf> {
+    let mut candidates = vec![
+        std::path::PathBuf::from("assets/samples/nativis-sample.webm"),
+        std::path::PathBuf::from("nativis-sample.webm"),
+    ];
+    if let Ok(exe) = std::env::current_exe() {
+        if let Some(dir) = exe.parent() {
+            candidates.push(dir.join("assets/samples/nativis-sample.webm"));
+            candidates.push(dir.join("nativis-sample.webm"));
+        }
+    }
+    for cand in candidates {
+        if cand.is_file() {
+            return Ok(cand);
+        }
+    }
+    resolve_sample_fallback_image()
+}
+
 fn prepare_ui_wallpapers(plugin_manager: &PluginManager) -> Vec<nativis_core::WallpaperEntry> {
-    let dirs = PluginManager::default_search_dirs();
+    let _ = resolve_sample_fallback_image();
+    let mut dirs = PluginManager::default_search_dirs();
+    for extra in [
+        std::path::PathBuf::from("assets/samples"),
+        UserConfig::config_dir().join("samples"),
+    ] {
+        if extra.is_dir() && !dirs.contains(&extra) {
+            dirs.push(extra);
+        }
+    }
+    if let Ok(exe) = std::env::current_exe() {
+        if let Some(dir) = exe.parent() {
+            let bundled = dir.join("assets/samples");
+            if bundled.is_dir() && !dirs.contains(&bundled) {
+                dirs.push(bundled);
+            }
+        }
+    }
     let dir_refs: Vec<&std::path::Path> = dirs.iter().map(|p| p.as_path()).collect();
     plugin_manager.discover_wallpapers_with_thumbnails(
         &dir_refs,
@@ -262,7 +333,16 @@ fn main() -> Result<()> {
                 return run_daemon(Some(initial_wallpaper));
             }
             "--decode-worker" => {
-                let media = args.get(2).map(|s| s.as_str()).unwrap_or("arlenchino.mp4");
+                let default_media;
+                let media = match args.get(2) {
+                    Some(s) => s.as_str(),
+                    None => {
+                        default_media = resolve_default_sample_media()?
+                            .to_string_lossy()
+                            .into_owned();
+                        &default_media
+                    }
+                };
                 return run_decode_worker(media);
             }
             "--ui" | "ui" => {
@@ -422,36 +502,89 @@ fn run_daemon(initial_wallpaper: Option<&str>) -> Result<()> {
     );
 
     // 3. Initial media backend
-    let initial_uri = initial_wallpaper.unwrap_or("arlenchino.mp4");
-    let asset_path = AssetPath::parse(initial_uri)
-        .unwrap_or_else(|_| AssetPath::parse("CuteBunny.jpg").unwrap());
+    let default_sample_path = resolve_default_sample_media()?;
+    let default_sample_str = default_sample_path.to_string_lossy().into_owned();
+    let fallback_path = resolve_sample_fallback_image()?;
+    let fallback_str = fallback_path.to_string_lossy().into_owned();
+
+    let requested_uri = initial_wallpaper
+        .map(|s| s.to_string())
+        .unwrap_or_else(|| default_sample_str.clone());
 
     let plugin_manager = build_plugin_manager();
-
-    let mut backend = plugin_manager
-        .open(&asset_path)
-        .or_else(|| {
-            let fallback = AssetPath::parse("CuteBunny.jpg").ok()?;
-            plugin_manager.open(&fallback)
-        })
-        .ok_or_else(|| anyhow::anyhow!("No plugin found for initial wallpaper: {}", initial_uri))?;
-
     let clock = MediaClock::new();
-    if let Err(e) = backend.open(&asset_path, &clock, &resources) {
+
+    // If the configured path is a missing file, log the reason and resolve fallback cleanly.
+    let mut active_uri = requested_uri.clone();
+    let mut active_asset_path = match AssetPath::parse(&requested_uri) {
+        Ok(p) => p,
+        Err(e) => {
+            let msg = format!(
+                "Invalid initial wallpaper URI '{}': {}. Falling back to built-in sample image '{}'.",
+                requested_uri, e, fallback_str
+            );
+            warn!("{}", msg);
+            *last_error.write() = Some(msg);
+            active_uri = fallback_str.clone();
+            AssetPath::parse(&fallback_str)?
+        }
+    };
+
+    if !std::path::Path::new(active_asset_path.path()).exists() {
+        if requested_uri == "assets/samples/nativis-sample.webm"
+            || requested_uri == "assets/samples/nativis-sample.png"
+        {
+            info!(
+                "Default sample '{}' not found in working directory; using '{}'",
+                requested_uri, default_sample_str
+            );
+            active_uri = default_sample_str.clone();
+            active_asset_path = AssetPath::parse(&default_sample_str)?;
+        } else {
+            let msg = format!(
+                "Configured wallpaper '{}' does not exist; falling back to built-in sample image '{}'.",
+                requested_uri, fallback_str
+            );
+            warn!("{}", msg);
+            *last_error.write() = Some(msg);
+            active_uri = fallback_str.clone();
+            active_asset_path = AssetPath::parse(&fallback_str)?;
+        }
+    }
+
+    let mut backend = match plugin_manager.open(&active_asset_path) {
+        Some(b) => b,
+        None => {
+            let msg = format!(
+                "No media plugin supports initial wallpaper '{}'; falling back to built-in sample image '{}'.",
+                active_uri, fallback_str
+            );
+            warn!("{}", msg);
+            *last_error.write() = Some(msg);
+            active_uri = fallback_str.clone();
+            active_asset_path = AssetPath::parse(&fallback_str)?;
+            plugin_manager.open(&active_asset_path).ok_or_else(|| {
+                anyhow::anyhow!("No plugin found for fallback image: {}", fallback_str)
+            })?
+        }
+    };
+
+    if let Err(e) = backend.open(&active_asset_path, &clock, &resources) {
         let msg = format!(
-            "Failed to open initial wallpaper '{}': {}. Falling back to default static image.",
-            initial_uri, e
+            "Failed to open initial wallpaper '{}': {}. Falling back to built-in sample image '{}'.",
+            active_uri, e, fallback_str
         );
         warn!("{}", msg);
         *last_error.write() = Some(msg);
-        let fallback = AssetPath::parse("CuteBunny.jpg")?;
+        active_uri = fallback_str.clone();
+        active_asset_path = AssetPath::parse(&fallback_str)?;
         let mut fallback_backend = plugin_manager
-            .open(&fallback)
+            .open(&active_asset_path)
             .ok_or_else(|| anyhow::anyhow!("No plugin found for fallback image"))?;
-        fallback_backend.open(&fallback, &clock, &resources)?;
+        fallback_backend.open(&active_asset_path, &clock, &resources)?;
         backend = fallback_backend;
-        *current_wallpaper.write() = Some("CuteBunny.jpg".to_string());
     }
+    *current_wallpaper.write() = Some(active_uri);
 
     info!("Starting runtime conductor loop with IPC command channel...");
     let config = RuntimeConfig { target_fps: 60 };
@@ -466,7 +599,7 @@ fn run_daemon(initial_wallpaper: Option<&str>) -> Result<()> {
         command_rx,
         runtime_resources,
         clock,
-        Some(asset_path),
+        Some(active_asset_path),
     )?;
 
     nativis_core::frame_trace::flush_and_shutdown();

@@ -56,7 +56,7 @@ Set-ExecutionPolicy -Scope Process Bypass -Force
 | ID | Scenario | OS | Question Answered |
 |---|---|---|---|
 | `S0` | Idle desktop baseline (no nativis) | Win / Linux | System RAM baseline (`Available MBytes` / `MemAvailable`), compositor idle CPU/RAM (`dwm.exe` / `plasmashell` / `kwin_wayland`), GPU idle baseline |
-| `S1` | Static image (`CuteBunny.jpg`) | Win / Linux | Fixed engine baseline cost (renderer, multi-monitor, IPC, swapchain/SHM) without video decode |
+| `S1` | Static image (`nativis-sample.png`) | Win / Linux | Fixed engine baseline cost (renderer, multi-monitor, IPC, swapchain/SHM) without video decode |
 | `S2a` | Primary 4K30 matrix (readback/zero-copy/VAAPI/software x downscale x GPU pref, randomized interleaved rounds) | Win / Linux | Optimal configuration per user-visible metric and variance across repeats |
 | `S2b` | Codec/resolution/fps clip matrix from `clips-manifest.json` | Win / Linux | Whether optimal decode/downscale config shifts by codec (`H.264`, `HEVC` 8/10-bit, `VP9`, `AV1`), resolution (`4K`/`1080p`), or fps (`30`/`60`) |
 | `S3` | Hidden / occluded / paused states | Win / Linux | **Windows:** verifies `Throttler` pauses (`Occlusion`/`DisplayOff`), whether Private Bytes are released vs only trimmed (`SetProcessWorkingSetSize`), and resume latency (`# first_present_after_resume`). **Linux KDE Wayland:** empirically measures cost when covered by a fullscreen Wayland window (`kde-wayland` only pauses on `org.freedesktop.ScreenSaver`, not fullscreen occlusion) |

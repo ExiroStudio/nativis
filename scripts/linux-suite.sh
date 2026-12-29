@@ -47,7 +47,7 @@ Options:
   --vaapi-bin <path>               Optional VAAPI-built binary (defaults to --bin)
   --clips-dir <dir>                Directory containing clips-manifest.json
   --clips <csv>                    Comma/semicolon separated extra/override clip paths
-  --static-image <path>            Static image for S1/preflight (default: CuteBunny.jpg)
+  --static-image <path>            Static image for S1/preflight (default: assets/samples/nativis-sample.png)
   --scenarios <csv>                Subset of scenarios (S0,S1,S2a,S2b,S3,S4,S6,S7)
   --repeats <N>                    Override repeat count per cell
   --warmup <sec>                   Warmup duration in seconds (default: 10)
@@ -160,10 +160,10 @@ else
 fi
 
 if [[ -z "$STATIC_IMAGE" ]]; then
-    if [[ -f "${ROOT_DIR}/CuteBunny.jpg" ]]; then
-        STATIC_IMAGE="${ROOT_DIR}/CuteBunny.jpg"
-    elif [[ -f "${ROOT_DIR}/windows-support/CuteBunny.jpg" ]]; then
-        STATIC_IMAGE="${ROOT_DIR}/windows-support/CuteBunny.jpg"
+    if [[ -f "${ROOT_DIR}/assets/samples/nativis-sample.png" ]]; then
+        STATIC_IMAGE="${ROOT_DIR}/assets/samples/nativis-sample.png"
+    elif [[ -f "${ROOT_DIR}/nativis-sample.png" ]]; then
+        STATIC_IMAGE="${ROOT_DIR}/nativis-sample.png"
     fi
 fi
 if [[ -n "$STATIC_IMAGE" && -f "$STATIC_IMAGE" ]]; then
@@ -1507,7 +1507,7 @@ if [[ "$PREFLIGHT_ONLY" -eq 1 ]]; then
     log_info "=== LINUX PREFLIGHT CHECKS ==="
     backup_state_and_arm_trap
     if [[ -z "$STATIC_IMAGE" || ! -f "$STATIC_IMAGE" ]]; then
-        log_info "FAIL: static image CuteBunny.jpg not found for launch smoke test."
+        log_info "FAIL: static image nativis-sample.png not found for launch smoke test."
         exit 1
     fi
     PF_DIR="${OUT_DIR}/preflight"
@@ -1551,7 +1551,7 @@ pre_sz, post_sz, final_sz, pcnt = int(pre_sz), int(post_sz), int(final_sz), int(
 print(f"Host: {env['os']} | kernel {env['kernel']} | desktop {env['desktop']} ({env['session_type']})")
 print(f"Binary: {env['binary_version']} | linkage={env['binary_ffmpeg_linkage']} | VAAPI strings={env['vaapi_strings_present']}")
 print(f"Power: {env['power_source']} | profile={env['power_profile']} | perf_event_paranoid={env['perf_event_paranoid']}")
-print(f"Smoke test (5s CuteBunny.jpg): alive={alive} handoff={handoff} status_no_truncate=({pre_sz}->{post_sz}) trace_final_bytes={final_sz} present_stats_rows={pcnt}")
+print(f"Smoke test (5s nativis-sample.png): alive={alive} handoff={handoff} status_no_truncate=({pre_sz}->{post_sz}) trace_final_bytes={final_sz} present_stats_rows={pcnt}")
 print()
 print(f"{'Metric':<35} {'Status':<20} {'Detail'}")
 print("-" * 90)

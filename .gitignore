@@ -24,3 +24,5 @@ platforms/*/licenses/
 evidence*
 clips
 *.old
+!assets/samples/
+!assets/samples/**

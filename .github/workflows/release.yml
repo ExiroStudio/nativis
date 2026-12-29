@@ -91,9 +91,9 @@ jobs:
           strip dist/nativis-linux-x86_64
           chmod +x dist/nativis-linux-x86_64
 
-          # Also package complete tarball including license notices and desktop platform bundles (KDE Plasma 5 & 6)
+          # Also package complete tarball including license notices, CC0 sample assets, and desktop platform bundles (KDE Plasma 5 & 6)
           cp dist/nativis-linux-x86_64 nativis
-          tar -czf dist/nativis-linux-x86_64.tar.gz nativis LICENSE THIRD_PARTY_NOTICES.md licenses/ platforms/
+          tar -czf dist/nativis-linux-x86_64.tar.gz nativis LICENSE THIRD_PARTY_NOTICES.md licenses/ assets/samples/ platforms/
           rm nativis
 
           # Compute SHA-256 checksums
@@ -195,6 +195,7 @@ jobs:
           Copy-Item "LICENSE" "target\package-windows\LICENSE"
           Copy-Item "THIRD_PARTY_NOTICES.md" "target\package-windows\THIRD_PARTY_NOTICES.md"
           Copy-Item "licenses" "target\package-windows\licenses" -Recurse -Force
+          Copy-Item "assets\samples" "target\package-windows\assets\samples" -Recurse -Force
 
           # Package compressed payload tar.gz
           tar -czf target\payload.tar.gz -C target\package-windows .
@@ -211,7 +212,7 @@ jobs:
 
           # Also package complete standalone zip archive for portable folder usage
           Set-Location "target\package-windows"
-          7z a "..\..\dist\nativis-windows-x86_64.zip" nativis.exe *.dll LICENSE THIRD_PARTY_NOTICES.md licenses
+          7z a "..\..\dist\nativis-windows-x86_64.zip" nativis.exe *.dll LICENSE THIRD_PARTY_NOTICES.md licenses assets
           Set-Location "..\.."
 
           # Generate SHA-256 checksums
